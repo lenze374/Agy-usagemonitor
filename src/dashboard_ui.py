@@ -29,7 +29,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       --um-ext: #c2410c;
       --um-off: #6d28d9;
       --um-g5: #047857;
-      --um-cg: #be185d;
+      --um-cg: #ea580c;
       --um-warn: #b45309;
       --um-danger: #b91c1c;
       --um-ok: #047857;
@@ -69,7 +69,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       --um-ext: #fdba74;
       --um-off: #d8b4fe;
       --um-g5: #6ee7b7;
-      --um-cg: #f9a8d4;
+      --um-cg: #fb923c;
       --um-warn: #fcd34d;
       --um-danger: #fca5a5;
       --um-ok: #6ee7b7;
@@ -530,6 +530,71 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       cursor: pointer;
       user-select: none;
     }
+    .range-bar {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .custom-range-row {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      margin: -2px 0 8px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--um-surface);
+      border: 1px solid var(--um-border);
+      font-size: 11px;
+      color: var(--um-muted);
+    }
+    .custom-range-row.show {
+      display: flex;
+    }
+    .date-input {
+      height: 24px;
+      padding: 0 6px;
+      border-radius: 6px;
+      border: 1px solid var(--um-border);
+      background: var(--um-bg);
+      color: var(--um-fg);
+      font-family: var(--um-mono);
+      font-size: 11px;
+    }
+    .rate-group-row {
+      cursor: pointer;
+    }
+    .rate-group-row:hover td {
+      background: var(--um-surface-hover);
+    }
+    .rate-caret {
+      display: inline-block;
+      width: 12px;
+      color: var(--um-muted);
+      font-size: 10px;
+    }
+    .rate-tier-cnt {
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--um-muted);
+      margin-left: 4px;
+    }
+    .rate-child-row td {
+      background: var(--um-surface-2);
+      font-size: 11px;
+      padding-top: 5px;
+      padding-bottom: 5px;
+    }
+    .rate-child-model {
+      padding-left: 20px !important;
+      font-family: var(--um-mono);
+      color: var(--um-fg-2);
+    }
+    .rates-tbl th, .rates-tbl td {
+      padding: 5px 6px;
+      font-size: 11px;
+    }
 
     .chart-card {
       position: relative;
@@ -724,7 +789,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       font-size: 11.5px;
     }
 
-    /* Sessions & Subagents Tab */
+    /* Sessions & Subagents Tab (harmonized with My Usage card/bar system) */
     .sess-controls {
       display: flex;
       flex-direction: column;
@@ -738,57 +803,84 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       gap: 6px;
       flex-wrap: wrap;
     }
+    .sess-filter-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .sess-select {
+      height: 26px;
+      padding: 0 8px;
+      font-size: 11px;
+      font-family: var(--um-sans);
+      border-radius: 7px;
+      background: var(--um-surface);
+      color: var(--um-fg);
+      border: 1px solid var(--um-border);
+    }
     .sess-input {
       flex: 1 1 130px;
       min-width: 110px;
+      height: 26px;
       background: var(--um-surface);
       color: var(--um-fg);
       border: 1px solid var(--um-border);
       border-radius: 7px;
-      padding: 4px 8px;
-      font-size: 11.5px;
+      padding: 0 8px;
+      font-size: 11px;
       font-family: var(--um-sans);
     }
     .sess-sum-card {
-      padding: 9px 10px;
+      padding: 10px 11px;
       display: flex;
       flex-direction: column;
-      gap: 3px;
+      gap: 4px;
     }
     .sess-sum-lbl {
-      font-size: 10.5px;
+      font-size: 11px;
+      font-weight: 500;
       color: var(--um-muted);
     }
     .sess-sum-val {
       font-family: var(--um-mono);
-      font-size: 14.5px;
+      font-size: 15.5px;
       font-weight: 700;
+      letter-spacing: -0.02em;
       color: var(--um-fg);
     }
     .sess-sum-sub {
       font-family: var(--um-mono);
       font-size: 10.5px;
       color: var(--um-muted);
-      word-break: break-word;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .proj-bars {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 7px;
       margin-bottom: 10px;
     }
     .proj-chip-row {
-      padding: 6px 9px;
-      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 10px;
+      border-radius: 9px;
       background: var(--um-surface);
       border: 1px solid var(--um-border);
       cursor: pointer;
       transition: border-color 0.15s, background 0.15s;
     }
-    .proj-chip-row:hover { background: var(--um-surface-hover); }
+    .proj-chip-row:hover {
+      background: var(--um-surface-hover);
+      border-color: var(--um-border-strong);
+    }
     .proj-chip-row.active {
       border-color: var(--um-local);
-      box-shadow: 0 0 0 1px color-mix(in srgb, var(--um-local) 40%, transparent);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--um-local) 38%, transparent);
     }
     .proj-top {
       display: flex;
@@ -796,10 +888,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       align-items: center;
       gap: 8px;
       font-size: 11.5px;
-      margin-bottom: 3px;
     }
     .proj-track {
-      height: 5px;
+      height: 7px;
+      width: 100%;
       border-radius: 99px;
       background: var(--um-surface-2);
       overflow: hidden;
@@ -807,7 +899,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .proj-fill {
       height: 100%;
       border-radius: 99px;
-      background: linear-gradient(90deg, var(--um-local), var(--um-off));
+      background: linear-gradient(90deg, var(--um-local), var(--um-g5));
     }
     .sess-tree-list {
       display: flex;
@@ -817,26 +909,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .sess-card {
       background: var(--um-surface);
       border: 1px solid var(--um-border);
-      border-radius: 10px;
+      border-radius: 9px;
       padding: 8px 10px;
-      box-shadow: var(--um-shadow-sm);
+      transition: border-color 0.15s;
+    }
+    .sess-card:hover {
+      border-color: var(--um-border-strong);
     }
     .sess-head {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
       gap: 6px 8px;
-      align-items: start;
+      align-items: center;
     }
     .sess-title-line {
       display: flex;
       align-items: center;
-      gap: 5px;
-      flex-wrap: wrap;
+      gap: 6px;
       min-width: 0;
+      flex-wrap: wrap;
     }
     .sess-title {
       font-weight: 600;
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--um-fg);
       word-break: break-word;
     }
@@ -856,9 +951,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       font-family: var(--um-mono);
     }
     .sess-cost-main {
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 700;
-      color: var(--um-local);
+      color: var(--um-fg);
     }
     .sess-cost-sub {
       font-size: 10px;
@@ -876,9 +971,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       font-family: var(--um-mono);
     }
     .btn-xs {
-      padding: 2px 6px;
+      padding: 2px 7px;
       font-size: 10.5px;
-      border-radius: 5px;
+      border-radius: 6px;
     }
     .sess-children {
       margin-top: 7px;
@@ -886,11 +981,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       border-left: 2px solid var(--um-border);
       display: flex;
       flex-direction: column;
-      gap: 5px;
+      gap: 6px;
     }
     .sess-child-card {
-      padding: 6px 8px;
-      border-radius: 7px;
+      padding: 7px 9px;
+      border-radius: 8px;
       background: var(--um-surface-2);
       border: 1px solid var(--um-border);
     }
@@ -898,15 +993,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       margin-top: 8px;
       padding: 8px 9px;
       border-radius: 8px;
-      background: var(--um-bg);
-      border: 1px solid var(--um-border-strong);
+      background: var(--um-surface-2);
+      border: 1px solid var(--um-border);
       display: flex;
       flex-direction: column;
       gap: 8px;
     }
     .sess-det-sec-title {
       font-size: 11px;
-      font-weight: 700;
+      font-weight: 600;
       color: var(--um-fg-2);
       margin-bottom: 4px;
     }
@@ -919,9 +1014,66 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       color: var(--um-fg-2);
     }
     .sess-mini-tbl th, .sess-mini-tbl td {
-      padding: 4px 6px;
+      padding: 5px 7px;
       font-size: 10.5px;
     }
+    .acct-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+      padding: 4px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--um-border);
+      background: var(--um-bg-2);
+      font-size: 11px;
+    }
+    .acct-bar[hidden] { display: none; }
+    .acct-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--um-muted);
+    }
+    .acct-dot.live { background: #16a34a; }
+    .acct-dot.hist { background: #d97706; }
+    .acct-select {
+      flex: 1;
+      min-width: 0;
+      max-width: 240px;
+      padding: 2px 6px;
+      font-size: 11px;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--um-fg);
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .acct-select:hover, .acct-select:focus {
+      border-color: var(--um-border);
+      background: var(--um-bg);
+    }
+    .btn-xs {
+      padding: 2px 7px;
+      font-size: 10.5px;
+      line-height: 1.3;
+    }
+    .acct-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      border: 1px solid rgba(217, 119, 6, 0.35);
+      background: rgba(217, 119, 6, 0.08);
+      color: var(--um-fg-2);
+      font-size: 11px;
+      line-height: 1.4;
+    }
+    .acct-banner[hidden] { display: none; }
   </style>
 </head>
 <body>
@@ -946,10 +1098,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <button class="tab" data-tab="sessions" id="tabSessions">会话透视</button>
       <button class="tab" data-tab="settings" id="tabSettings">设置与诊断</button>
     </div>
+    <div id="accountBar" class="acct-bar" hidden>
+      <span id="acctDot" class="acct-dot live"></span>
+      <select id="accountSelect" class="acct-select" aria-label="Account"></select>
+      <span id="acctPlanPill" class="meta-pill"></span>
+      <button id="btnClaimLegacy" class="btn btn-xs" hidden>认领历史</button>
+      <button id="btnAcctBackLive" class="btn btn-xs" hidden>切回当前</button>
+    </div>
   </div>
 
   <!-- TAB 1: OVERVIEW -->
   <div id="pane-overview" class="pane active">
+    <div id="acctHistBanner" class="acct-banner" hidden></div>
     <div class="sec-head">
       <span class="sec-title" id="secRemTitle">当前剩余额度</span>
       <span id="metaLine" class="sec-sub">-</span>
@@ -995,23 +1155,31 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <!-- TAB 2: MONITOR CHARTS & EVENTS -->
   <div id="pane-monitor" class="pane">
     <div class="toolbar">
-      <div style="display:flex;align-items:center;gap:4px;">
-        <span class="toolbar-lbl" id="lblWin">看最近:</span>
+      <div class="range-bar">
+        <span class="toolbar-lbl" id="lblWin">区间:</span>
         <div class="seg-mini" id="winGroup">
-          <button data-win="today" id="btnWinToday">今天</button>
-          <button class="active" data-win="24h" id="btnWin24h">近24小时</button>
-          <button data-win="7d" id="btnWin7d">近7天</button>
+          <button class="active" data-win="24h" id="btnWin24h">24h</button>
+          <button data-win="7d" id="btnWin7d">7d</button>
+          <button data-win="custom" id="btnWinCustom">自定义</button>
         </div>
       </div>
-      <div class="seg-mini" id="poolGroup">
-        <button class="active" data-pool="gemini" id="btnPoolGem">Gemini</button>
-        <button data-pool="cg" id="btnPoolCg">Claude/GPT</button>
-        <button data-pool="both" id="btnPoolBoth">全部</button>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <div class="seg-mini" id="poolGroup">
+          <button class="active" data-pool="gemini" id="btnPoolGem">Gemini</button>
+          <button data-pool="cg" id="btnPoolCg">Claude/GPT</button>
+          <button data-pool="both" id="btnPoolBoth">全部</button>
+        </div>
+        <label class="toggle-chk" id="lblRawNoise">
+          <input type="checkbox" id="chkRawNoise" />
+          <span id="txtRawNoise">对比原始数据</span>
+        </label>
       </div>
-      <label class="toggle-chk" id="lblRawNoise">
-        <input type="checkbox" id="chkRawNoise" />
-        <span id="txtRawNoise">对比原始数据</span>
-      </label>
+    </div>
+    <div id="monCustomRow" class="custom-range-row">
+      <input type="date" id="monDateStart" class="date-input" />
+      <span>–</span>
+      <input type="date" id="monDateEnd" class="date-input" />
+      <button class="btn btn-xs" id="btnMonCustomAll">全部</button>
     </div>
 
     <div class="card chart-card">
@@ -1036,7 +1204,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="chart-legend">
         <span class="leg-item"><i class="leg-dot" style="background:var(--um-local)"></i><span id="legMine">我用的</span></span>
         <span class="leg-item"><i class="leg-dot" style="background:var(--um-ext)"></i><span id="legExt">别人用的</span></span>
-        <span class="leg-item"><i class="leg-dot" style="background:var(--um-off)"></i><span id="legSleep">电脑休眠期间</span></span>
+        <span class="leg-item"><i class="leg-dot" style="background:var(--um-off)"></i><span id="legSleep">离线时</span></span>
       </div>
       <div class="svg-host" id="barChartHost">
         <div id="barTooltip" class="chart-tooltip"></div>
@@ -1057,7 +1225,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <thead>
           <tr>
             <th id="thChgTime">时间</th>
-            <th class="num" id="thChgG5">Gem 5h 剩</th>
             <th class="num" id="thChgGw">Gem 这周 剩</th>
             <th class="num" id="thChgCw">C/G 这周 剩</th>
             <th id="thChgTag">当时情况</th>
@@ -1070,12 +1237,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   <!-- TAB 3: LEDGER & MODELS -->
   <div id="pane-ledger" class="pane">
-    <div class="sec-head">
-      <span class="sec-title" id="secModelsTitle">我最常用哪些模型</span>
+    <div class="toolbar">
+      <div class="range-bar">
+        <span class="toolbar-lbl" id="lblLedWin">区间:</span>
+        <div class="seg-mini" id="ledgerWinGroup">
+          <button data-lwin="24h" id="btnLwin24h">24h</button>
+          <button class="active" data-lwin="7d" id="btnLwin7d">7d</button>
+          <button data-lwin="custom" id="btnLwinCustom">自定义</button>
+        </div>
+      </div>
       <div class="seg-mini" id="modelSortGroup">
         <button class="active" data-msort="quota" id="btnModelSortQuota">按耗额</button>
         <button data-msort="token" id="btnModelSortToken">按Token</button>
       </div>
+    </div>
+    <div id="ledCustomRow" class="custom-range-row">
+      <input type="date" id="ledDateStart" class="date-input" />
+      <span>–</span>
+      <input type="date" id="ledDateEnd" class="date-input" />
+      <button class="btn btn-xs" id="btnLedCustomAll">全部</button>
+    </div>
+    <div class="sec-head" style="margin-top:4px;">
+      <span class="sec-title" id="secModelsTitle">我最常用哪些模型</span>
+      <span id="ledgerSumTag" class="sec-sub"></span>
     </div>
     <div class="models-meta-line" id="modelsMetaSub">In:Cache:Out = 1:0.05:5</div>
     <div id="modelBars" class="model-bars"></div>
@@ -1105,37 +1289,44 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div id="pane-sessions" class="pane">
     <div class="sess-controls">
       <div class="sess-row">
-        <div class="seg-mini" id="sessWinGroup">
-          <button data-swin="today" id="btnSwinToday">今日</button>
-          <button data-swin="24h" id="btnSwin24h">24h</button>
-          <button class="active" data-swin="week" id="btnSwinWeek">本周</button>
-          <button data-swin="7d" id="btnSwin7d">7d</button>
-          <button data-swin="all" id="btnSwinAll">全部</button>
+        <div class="range-bar">
+          <div class="seg-mini" id="sessWinGroup">
+            <button data-swin="24h" id="btnSwin24h">24h</button>
+            <button class="active" data-swin="7d" id="btnSwin7d">7d</button>
+            <button data-swin="custom" id="btnSwinCustom">自定义</button>
+          </div>
         </div>
-        <select id="sessSortSelect" title="Sort">
+        <select id="sessSortSelect" class="sess-select" title="Sort">
           <option value="tree_quota" id="optSortTree">按总耗额</option>
           <option value="subagent_quota" id="optSortSub">按子代理耗额</option>
           <option value="tokens" id="optSortTok">按 Token</option>
           <option value="recent" id="optSortRec">按最近活跃</option>
         </select>
       </div>
-      <div class="sess-row">
-        <select id="sessProjSelect" style="max-width:46%;">
+      <div id="sessCustomRow" class="custom-range-row" style="margin:0;">
+        <input type="date" id="sessDateStart" class="date-input" />
+        <span>–</span>
+        <input type="date" id="sessDateEnd" class="date-input" />
+        <button class="btn btn-xs" id="btnSessCustomAll">全部</button>
+      </div>
+      <div class="sess-filter-row">
+        <select id="sessProjSelect" class="sess-select" style="max-width:44%;">
           <option value="" id="optProjAll">全部项目</option>
         </select>
         <input id="sessSearchInput" class="sess-input" type="search" placeholder="搜索标题 / ID / 模型..." />
         <label class="toggle-chk">
           <input type="checkbox" id="chkGroupOrphans" checked />
-          <span id="txtGroupOrphans">折叠无父后台代理</span>
+          <span id="txtGroupOrphans">折叠后台代理</span>
         </label>
       </div>
     </div>
 
     <div class="sec-head" style="margin-top:4px;">
-      <span class="sec-title" id="secSessSummaryTitle">会话与子代理透视总览</span>
+      <span class="sec-title" id="secSessSummaryTitle">会话与子代理概览</span>
       <span id="sessMetaLine" class="sec-sub">-</span>
     </div>
-    <div id="sessSummaryGrid" class="grid-2" style="margin-bottom:10px;"></div>
+    <div id="sessSummaryGrid" class="grid-2" style="margin-bottom:8px;"></div>
+    <div id="sessRecHint" class="models-meta-line" style="display:none;margin-top:0;"></div>
 
     <div class="sec-head">
       <span class="sec-title" id="secSessProjTitle">按项目消耗分布 (点击筛选)</span>
@@ -1165,6 +1356,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <button class="btn" id="btnBackfill">补录缺失 Token</button>
       <button class="btn btn-primary" id="btnCopySummary">复制文本摘要</button>
       <button class="btn" id="btnDownloadSummary">下载 .txt 摘要</button>
+      <button class="btn" id="btnUnclaimLegacy" hidden style="grid-column:1 / -1">解除历史账号绑定</button>
     </div>
     <div id="opsToast" class="toast"></div>
 
@@ -1183,6 +1375,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="sec-head">
+      <span class="sec-title" id="secRatesTitle">当前识别模型标价</span>
+      <span id="ratesMetaSub" class="sec-sub">周额度 / 1M Token (1:0.05:5)</span>
+    </div>
+    <div class="table-wrap" style="margin-bottom:6px;">
+      <table class="rates-tbl">
+        <thead>
+          <tr>
+            <th id="thRateModel">模型</th>
+            <th class="num" id="thRateIn">In</th>
+            <th class="num" id="thRateCache">Cache</th>
+            <th class="num" id="thRateOut">Out</th>
+            <th id="thRateStatus">状态</th>
+          </tr>
+        </thead>
+        <tbody id="ratesBody"></tbody>
+      </table>
+    </div>
+
+    <div class="sec-head">
       <span class="sec-title" id="secDiagTitle">运行诊断</span>
     </div>
     <div id="diagCard" class="card"></div>
@@ -1196,6 +1407,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const uiToken = params.get('token') || '';
     let activeTab = 'overview';
     let currentWindow = '24h';
+    let monStartDate = '';
+    let monEndDate = '';
+    const _savedLedWin = localStorage.getItem('um_ledger_win');
+    let ledgerWindow = ['24h', '7d', 'custom'].includes(_savedLedWin) ? _savedLedWin : '7d';
+    let ledStartDate = '';
+    let ledEndDate = '';
     let overviewBurstWindow = '24h';
     let linePoolMode = 'gemini';
     let barPoolMode = 'gw';
@@ -1203,10 +1420,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     let modelSortMode = localStorage.getItem('um_model_sort') === 'token' ? 'token' : 'quota';
     let showRawNoise = false;
     let latestData = null;
+    let fullHydrated = false;
+    let dashReqSeq = 0;
     let bootUiVersion = '';
     let langPref = localStorage.getItem('um_lang') || 'auto';
-    let sessWindow = 'week';
+    let sessWindow = '7d';
+    let sessStartDate = '';
+    let sessEndDate = '';
     let sessProject = '';
+    let selectedAccountId = localStorage.getItem('um_account') || 'auto';
+    let lastRenderedAccountId = '';
+    const ratesToggleOverride = new Map();
     let sessQuery = '';
     let sessSortBy = 'tree_quota';
     let sessGroupOrphans = true;
@@ -1235,8 +1459,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         secExt: '最近别人啥时候在用',
         secBill: '我的简明账单 (Gemini 周额度)',
         winToday: '今天',
-        win24h: '近24小时',
-        win7d: '近7天',
+        win24h: '24h',
+        win7d: '7d',
+        winCustom: '自定义',
+        winAll: '全部',
         allPools: '全部',
         thPeriod: '时间',
         thTurnsSteps: '对话/步数',
@@ -1264,8 +1490,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         extShare: p => `别人占 ${p}%`,
         chipMine: '我用的',
         chipExtOn: '别人用的(电脑开着时)',
-        chipExtOff: '电脑休眠期间',
-        recNote: '按你电脑的 Token 记录算「我用的」，其余扣额计入「别人用的 / 休眠期间」。',
+        chipExtOff: '离线时',
+        recNote: '按你电脑的 Token 记录算「我用的」，其余扣额计入「别人用的 / 离线时」。',
         pendingPreresNote: p => `当前含未结算预扣约 ${p}%（已按本机 Token 暂修正）`,
         tokenCorrNote: p => `已按本机 Token 修正预扣错位 ${p}%`,
         covPartialNote: s => `监控自 ${s} 起覆盖（分账按同区间对齐）`,
@@ -1274,7 +1500,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         gemWeekTitle: 'Gemini 这周',
         cgWeekTitle: 'Claude/GPT 这周',
         pillIdle: '我没用电脑时',
-        pillSleep: '电脑休眠期间',
+        pillSleep: '离线时',
         pillConc: '与你同时用',
         pillMixedConc: '含与你同时用',
         pillDual: '双池',
@@ -1285,7 +1511,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         fiveHUnit: '5小时',
         noExtBursts: '这段时间没人偷偷用你的额度',
         burstsMeta: (w, n, parts) => `${w} 共 ${n} 次${parts ? ' · ' + parts : ''}`,
-        lookRecent: '看最近:',
+        lookRecent: '区间:',
         compareRaw: '对比原始数据',
         compareRawTip: '叠加官方未过滤跳变的原始曲线',
         lineTitle: '额度剩余走势',
@@ -1296,8 +1522,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         barDayCg: '每天谁用了多少 (Claude/GPT)',
         barHourGem: '每小时谁用了多少 (Gemini)',
         barHourCg: '每小时谁用了多少 (Claude/GPT)',
-        chartSleep: '休眠',
-        stSleepWake: '休眠刚醒',
+        chartSleep: '离线时',
+        stSleepWake: '离线恢复',
         stIdle: '我没用电脑',
         stActive: '你正在用',
         barTotal: v => `共 ${v}`,
@@ -1305,12 +1531,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         filterExt: '仅他人消耗',
         filterReset: '重置',
         thChgTime: '时间',
-        thChgG5: 'Gem 5h 剩',
         thChgGw: 'Gem 这周 剩',
         thChgCw: 'C/G 这周 剩',
         thChgTag: '当时情况',
         noChanges: '当前筛选下没有扣额记录',
         secModels: '我最常用哪些模型',
+        ledgerSummaryLine: (turns, steps, tok, wk) => `${turns} 轮 / ${steps} 步 · ${tok} · ${wk}`,
         sortByQuota: '按耗额',
         sortByToken: '按Token',
         modelsMetaToken: '按总 Token (In+Cache+Out) 排序',
@@ -1347,6 +1573,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         presetUltra20x: 'Google AI Ultra 20x（carbon 0.5% · neon 0.125% · hydrogen 0.0625%）',
         presetNote: '仅适用于 Ultra 5x / 20x 用户冷启动估算；Pro 与免费用户请保持关闭。积累到本机干净实测样本后会自动覆盖预设；gemini-4-argon 暂不预置，会在首轮实测后自动校准。',
         presetSaved: p => `已切换单价预设: ${p}`,
+        secRates: '当前识别模型标价',
+        ratesUnit: '周额度 / 1M Token (1:0.05:5)',
+        thRateModel: '模型',
+        thRateIn: 'In',
+        thRateCache: 'Cache',
+        thRateOut: 'Out',
+        thRateStatus: '状态',
+        rateCalibrated: n => `已校准(${n})`,
+        rateSibling: '同系',
+        ratePresetBadge: '预设',
+        ratePendingBadge: '待采集',
+        rateAvgTag: '均值',
+        rateTierCount: n => `${n}档`,
+        noRates: '暂无已识别模型',
         secDiag: '运行诊断',
         running: '执行中...',
         done: '已完成',
@@ -1367,41 +1607,55 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         diagTranscriptSync: '转录补录轮次',
         diagDir: '数据存储目录',
         diagEnv: '运行环境',
+        diagAccount: '当前账号',
+        diagAccountsCount: '已识别账号数',
+        diagLegacyBound: '历史数据归属',
+        acctAuto: lbl => lbl ? `自动跟随 (${lbl})` : '自动跟随当前',
+        acctLegacy: '历史未标记 (Legacy)',
+        acctActiveTag: '当前',
+        acctBackLive: '切回当前',
+        acctClaimLegacy: '认领历史',
+        acctUnclaimLegacy: '解除历史账号绑定',
+        acctClaimLegacyDone: '已将历史未标记数据归入当前账号',
+        acctUnclaimLegacyDone: '已解除历史数据绑定，旧数据恢复为 Legacy',
+        acctHistBanner: cur => `正在查看历史账号存档（当前登录：${cur}）`,
+        secRemHistTitle: '上次记录水位',
         updatedAt: t => `更新于 ${t}`,
+        lastUpdatedAt: t => `上次更新 ${t}`,
+        syncingSuffix: ' · 同步中...',
+        loadingDetails: '正在加载分账与账单...',
         refreshFail: m => `刷新失败: ${m}`,
         tagReset: '额度重置',
-        tagSleep: d => `休眠期间(${d})`,
+        tagSleep: d => `离线时(${d})`,
         tagExtIdle: d => `别人用了(闲置${d})`,
         tagExt: '别人用了',
         tagActive: '你正在用',
         tagJustNow: s => `你刚用完(${s}秒前)`,
-        sessWinToday: '今日',
         sessWin24h: '24h',
-        sessWinWeek: '本周',
         sessWin7d: '7d',
-        sessWinAll: '全部',
+        sessWinCustom: '自定义',
         optSortTree: '按总耗额',
         optSortSub: '按子代理耗额',
         optSortTok: '按 Token',
         optSortRec: '按最近活跃',
         optProjAll: '全部项目',
         sessSearchPh: '搜索标题 / ID / 模型...',
-        txtGroupOrphans: '折叠无父后台代理',
-        secSessSummaryTitle: '会话与子代理透视总览',
+        txtGroupOrphans: '折叠后台代理',
+        secSessSummaryTitle: '会话与子代理概览',
         secSessProjTitle: '按项目消耗分布 (点击筛选)',
         secSessTreeTitle: '会话与子代理树 (点击展开与详情)',
         sessClickClear: '点已选项目可取消筛选',
         sessCardCount: '活跃会话 / 子代理',
-        sessCardCountSub: (n, r, c) => `共 ${n} 个活跃节点 · 本地已校准 ${c} 个模型`,
-        sessCardSpend: '透视周耗额 (含5h参考)',
-        sessCardUncal: t => `另有待校准 Token ${t} (未计%)`,
+        sessCardCountSub: (n, r, c) => `共 ${n} 个节点 · 已校准 ${c} 个模型`,
+        sessCardSpend: '周额度估算消耗',
+        sessCardUncal: t => `另有待校准 Token ${t}`,
         sessCardAllCal: '当前活跃步骤均已纳入估算',
-        sessCardSubShare: '子代理总占比',
-        sessCardSubSub: (wk, tk) => `子代理周耗 ${wk} · Token ${tk}`,
-        sessCardRec: '与主账本 localEst 对账',
+        sessCardSubShare: '子代理占比',
+        sessCardSubSub: (wk, tk) => `子代理 ${wk} · ${tk}`,
+        sessCardRec: '与主账本对账',
         sessCardRecDiff: (l, d) => `主账本 ${l} · 差值 ${d}`,
-        sessCardRecNoLedger: '全部历史窗口不做主账本局部截断对账',
-        sessRecNote: '差异通常来自尚未进账的进行中轮次或补录前后台子代理',
+        sessCardRecNoLedger: '全部窗口不作局部对账',
+        sessRecNote: '差异通常来自进行中轮次或补录前后台子代理',
         sessNoData: '当前筛选下没有匹配的会话记录',
         sessLoading: '正在加载会话透视...',
         sessLoadFail: m => `加载会话透视失败: ${m}`,
@@ -1456,6 +1710,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         winToday: 'Today',
         win24h: '24h',
         win7d: '7d',
+        winCustom: 'Custom',
+        winAll: 'All',
         allPools: 'All',
         thPeriod: 'Period',
         thTurnsSteps: 'Turns/Steps',
@@ -1483,8 +1739,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         extShare: p => `Ext ${p}%`,
         chipMine: 'Mine',
         chipExtOn: 'External (while awake)',
-        chipExtOff: 'During sleep',
-        recNote: '"Mine" is derived from local token usage; remaining pool deductions count as external / sleep.',
+        chipExtOff: 'While offline',
+        recNote: '"Mine" is derived from local token usage; remaining pool deductions count as external / offline.',
         pendingPreresNote: p => `Includes ~${p}% pending pre-reservation (adjusted via local tokens)`,
         tokenCorrNote: p => `Adjusted ${p}% pre-reservation shift via local tokens`,
         covPartialNote: s => `Monitor coverage starts ${s} (reconciled over same span)`,
@@ -1493,7 +1749,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         gemWeekTitle: 'Gemini Weekly',
         cgWeekTitle: 'Claude/GPT Weekly',
         pillIdle: 'While idle',
-        pillSleep: 'During sleep',
+        pillSleep: 'While offline',
         pillConc: 'Concurrent',
         pillMixedConc: 'Incl. concurrent',
         pillDual: 'Both pools',
@@ -1515,8 +1771,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         barDayCg: 'Daily Split (Claude/GPT)',
         barHourGem: 'Hourly Split (Gemini)',
         barHourCg: 'Hourly Split (Claude/GPT)',
-        chartSleep: 'Sleep',
-        stSleepWake: 'Wake after sleep',
+        chartSleep: 'Offline',
+        stSleepWake: 'Back online',
         stIdle: 'Idle',
         stActive: 'Active',
         barTotal: v => `Total ${v}`,
@@ -1524,12 +1780,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         filterExt: 'External only',
         filterReset: 'Resets',
         thChgTime: 'Time',
-        thChgG5: 'Gem 5h Left',
         thChgGw: 'Gem Wk Left',
         thChgCw: 'C/G Wk Left',
         thChgTag: 'Context',
         noChanges: 'No matching deduction events',
         secModels: 'Calibrated Model Usage',
+        ledgerSummaryLine: (turns, steps, tok, wk) => `${turns} turns / ${steps} steps · ${tok} · ${wk}`,
         sortByQuota: 'By Quota',
         sortByToken: 'By Tokens',
         modelsMetaToken: 'Sorted by total tokens (In+Cache+Out)',
@@ -1566,6 +1822,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         presetUltra20x: 'Google AI Ultra 20x (carbon 0.5% · neon 0.125% · hydrogen 0.0625%)',
         presetNote: 'Applies to Google AI Ultra 5x / 20x cold start only; keep Off for Pro & Free tiers. Local clean samples always override presets automatically. gemini-4-argon stays un-seeded until observed locally.',
         presetSaved: p => `Rate preset updated: ${p}`,
+        secRates: 'Recognized Model Rates',
+        ratesUnit: 'Weekly % / 1M Tok (1:0.05:5)',
+        thRateModel: 'Model',
+        thRateIn: 'In',
+        thRateCache: 'Cache',
+        thRateOut: 'Out',
+        thRateStatus: 'Status',
+        rateCalibrated: n => `Cal(${n})`,
+        rateSibling: 'Fallback',
+        ratePresetBadge: 'Preset',
+        ratePendingBadge: 'Pending',
+        rateAvgTag: 'avg',
+        rateTierCount: n => `${n} tiers`,
+        noRates: 'No recognized models yet',
         secDiag: 'Diagnostics',
         running: 'Running...',
         done: 'Done',
@@ -1586,41 +1856,55 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         diagTranscriptSync: 'Transcript-Synced Turns',
         diagDir: 'Runtime Data Dir',
         diagEnv: 'Platform / Python',
+        diagAccount: 'Account',
+        diagAccountsCount: 'Detected Accounts',
+        diagLegacyBound: 'Legacy History Bound',
+        acctAuto: lbl => lbl ? `Auto (${lbl})` : 'Auto (Active)',
+        acctLegacy: 'Legacy (Untagged)',
+        acctActiveTag: 'Active',
+        acctBackLive: 'Back to Live',
+        acctClaimLegacy: 'Claim Legacy',
+        acctUnclaimLegacy: 'Unbind Legacy History',
+        acctClaimLegacyDone: 'Linked legacy untagged history to this account',
+        acctUnclaimLegacyDone: 'Unlinked legacy history back to standalone Legacy archive',
+        acctHistBanner: cur => `Viewing historical account archive (signed in: ${cur})`,
+        secRemHistTitle: 'Last Recorded Quota',
         updatedAt: t => `Updated ${t}`,
+        lastUpdatedAt: t => `Last updated ${t}`,
+        syncingSuffix: ' · Syncing...',
+        loadingDetails: 'Loading attribution & ledger...',
         refreshFail: m => `Refresh failed: ${m}`,
         tagReset: 'Quota Reset',
-        tagSleep: d => `Sleep (${d})`,
+        tagSleep: d => `Offline (${d})`,
         tagExtIdle: d => `External (idle ${d})`,
         tagExt: 'External',
         tagActive: 'Active',
         tagJustNow: s => `Recent (${s}s ago)`,
-        sessWinToday: 'Today',
         sessWin24h: '24h',
-        sessWinWeek: 'Week',
         sessWin7d: '7d',
-        sessWinAll: 'All',
+        sessWinCustom: 'Custom',
         optSortTree: 'Tree Spend',
         optSortSub: 'Subagent Spend',
         optSortTok: 'Tokens',
         optSortRec: 'Most Recent',
         optProjAll: 'All Projects',
         sessSearchPh: 'Search title / ID / model...',
-        txtGroupOrphans: 'Group unparented background agents',
-        secSessSummaryTitle: 'Session & Subagent Telemetry',
+        txtGroupOrphans: 'Group background agents',
+        secSessSummaryTitle: 'Session & Subagent Overview',
         secSessProjTitle: 'Usage by Project (Click to Filter)',
         secSessTreeTitle: 'Session & Subagent Trees',
         sessClickClear: 'Click active project again to clear',
         sessCardCount: 'Active Roots / Subagents',
-        sessCardCountSub: (n, r, c) => `${n} active nodes · ${c} calibrated models`,
-        sessCardSpend: 'Telemetry Weekly Spend (5h ref)',
-        sessCardUncal: t => `+${t} uncalibrated tokens (excluded from %)`,
-        sessCardAllCal: 'All active steps are calibrated/estimated',
+        sessCardCountSub: (n, r, c) => `${n} nodes · ${c} calibrated models`,
+        sessCardSpend: 'Estimated Weekly Spend',
+        sessCardUncal: t => `+${t} uncalibrated tokens`,
+        sessCardAllCal: 'All active steps calibrated/estimated',
         sessCardSubShare: 'Subagent Share',
-        sessCardSubSub: (wk, tk) => `Subagents ${wk} · Tokens ${tk}`,
-        sessCardRec: 'Reconcile vs Main Ledger',
+        sessCardSubSub: (wk, tk) => `Subagents ${wk} · ${tk}`,
+        sessCardRec: 'Reconcile vs Ledger',
         sessCardRecDiff: (l, d) => `Ledger ${l} · Diff ${d}`,
-        sessCardRecNoLedger: 'Full-history view skips windowed ledger diff',
-        sessRecNote: 'Diff typically reflects in-flight turns or pre-hook background runs',
+        sessCardRecNoLedger: 'Skipped for full-history view',
+        sessRecNote: 'Diff typically reflects in-flight turns or pre-hook runs',
         sessNoData: 'No matching sessions in this filter',
         sessLoading: 'Loading session telemetry...',
         sessLoadFail: m => `Failed to load sessions: ${m}`,
@@ -1691,9 +1975,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('thPoolTot').textContent = t.thPoolTot;
 
       document.getElementById('lblWin').textContent = t.lookRecent;
-      document.getElementById('btnWinToday').textContent = t.winToday;
       document.getElementById('btnWin24h').textContent = t.win24h;
       document.getElementById('btnWin7d').textContent = t.win7d;
+      document.getElementById('btnWinCustom').textContent = t.winCustom;
+      document.getElementById('btnMonCustomAll').textContent = t.winAll;
       document.getElementById('btnPoolBoth').textContent = t.allPools;
       document.getElementById('lblRawNoise').title = t.compareRawTip;
       document.getElementById('txtRawNoise').textContent = t.compareRaw;
@@ -1708,11 +1993,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('btnChgExt').textContent = t.filterExt;
       document.getElementById('btnChgReset').textContent = t.filterReset;
       document.getElementById('thChgTime').textContent = t.thChgTime;
-      document.getElementById('thChgG5').textContent = t.thChgG5;
       document.getElementById('thChgGw').textContent = t.thChgGw;
       document.getElementById('thChgCw').textContent = t.thChgCw;
       document.getElementById('thChgTag').textContent = t.thChgTag;
 
+      document.getElementById('lblLedWin').textContent = t.lookRecent;
+      document.getElementById('btnLwin24h').textContent = t.win24h;
+      document.getElementById('btnLwin7d').textContent = t.win7d;
+      document.getElementById('btnLwinCustom').textContent = t.winCustom;
+      document.getElementById('btnLedCustomAll').textContent = t.winAll;
       document.getElementById('secModelsTitle').textContent = t.secModels;
       const btnQuota = document.getElementById('btnModelSortQuota');
       const btnToken = document.getElementById('btnModelSortToken');
@@ -1741,13 +2030,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('optPresetUltra5x').textContent = t.presetUltra5x;
       document.getElementById('optPresetUltra20x').textContent = t.presetUltra20x;
       document.getElementById('presetNote').textContent = t.presetNote;
+      const backBtn = document.getElementById('btnAcctBackLive');
+      if (backBtn) backBtn.textContent = t.acctBackLive;
+      const claimBtn = document.getElementById('btnClaimLegacy');
+      if (claimBtn) claimBtn.textContent = t.acctClaimLegacy;
+      const unclaimBtn = document.getElementById('btnUnclaimLegacy');
+      if (unclaimBtn) unclaimBtn.textContent = t.acctUnclaimLegacy;
+      document.getElementById('secRatesTitle').textContent = t.secRates;
+      document.getElementById('ratesMetaSub').textContent = t.ratesUnit;
+      document.getElementById('thRateModel').textContent = t.thRateModel;
+      document.getElementById('thRateIn').textContent = t.thRateIn;
+      document.getElementById('thRateCache').textContent = t.thRateCache;
+      document.getElementById('thRateOut').textContent = t.thRateOut;
+      document.getElementById('thRateStatus').textContent = t.thRateStatus;
       document.getElementById('secDiagTitle').textContent = t.secDiag;
 
-      document.getElementById('btnSwinToday').textContent = t.sessWinToday;
       document.getElementById('btnSwin24h').textContent = t.sessWin24h;
-      document.getElementById('btnSwinWeek').textContent = t.sessWinWeek;
       document.getElementById('btnSwin7d').textContent = t.sessWin7d;
-      document.getElementById('btnSwinAll').textContent = t.sessWinAll;
+      document.getElementById('btnSwinCustom').textContent = t.sessWinCustom;
+      document.getElementById('btnSessCustomAll').textContent = t.winAll;
       document.getElementById('optSortTree').textContent = t.optSortTree;
       document.getElementById('optSortSub').textContent = t.optSortSub;
       document.getElementById('optSortTok').textContent = t.optSortTok;
@@ -1913,7 +2214,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (effLang() === 'zh-CN') return st;
       return String(st || 'OK')
         .replace('正常', 'OK')
-        .replace('跨休眠剔除', 'Sleep skipped')
+        .replace('跨休眠剔除', 'Offline-gap skipped')
         .replace('假重置已剔除', 'Rollback skipped')
         .replace('跨周重置', 'Cycle reset')
         .replace('转录补录', 'Transcript sync')
@@ -1965,9 +2266,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const poolPill = b.pool === 'claude_gpt'
           ? '<span class="pill warn">Claude/GPT</span>'
           : (b.pool === 'both' ? `<span class="pill danger">${esc(t.pillDual)}</span>` : '<span class="pill local">Gemini</span>');
+        const gemRatio = Number(((d.diagnostics || {}).geminiRatio || {}).ratio || 4) || 4;
         const valParts = [];
-        if (b.gwDelta > 0) valParts.push(`-${b.gwDelta.toFixed(2)}% (${t.weeklyUnit})`);
-        else if (b.g5Delta > 0) valParts.push(`-${b.g5Delta.toFixed(2)}% (${t.fiveHUnit})`);
+        if (b.gwDelta > 0) valParts.push(`-${b.gwDelta.toFixed(2)}%`);
+        else if (b.g5Delta > 0) valParts.push(`~-${(b.g5Delta / gemRatio).toFixed(2)}%`);
         if (b.cwDelta > 0) valParts.push(`C/G -${b.cwDelta.toFixed(2)}%`);
         const sShort = b.startIso.slice(5, 16);
         const eShort = b.endIso.slice(5, 16);
@@ -1985,7 +2287,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </div>
               <div class="burst-sub">
                 <span>${esc(t.durApprox(fmtDuration(b.durationMin)))}</span>
-                ${b.g5Delta > 0 && b.gwDelta > 0 ? `<span>${esc(t.sub5hPool(`-${b.g5Delta.toFixed(2)}%`))}</span>` : ''}
                 ${b.hasConcurrent && b.concurrentGwDelta > 0.01 ? `<span>${esc(t.subConc(`-${b.concurrentGwDelta.toFixed(2)}%`))}</span>` : ''}
               </div>
             </div>
@@ -2012,6 +2313,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       hb.textContent = d.hookEnabled ? t.hookOn : t.hookOff;
       hb.className = 'pill ' + (d.hookEnabled ? 'ok' : 'danger');
 
+      const isPartial = Boolean(d.partial);
       const recWk = (d.reconciliation || {}).week || {};
       const gemRec = recWk.gemini || {};
       const cgRec = recWk.claude_gpt || {};
@@ -2051,7 +2353,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
           const barHtml = `<div class="dual-seg" style="width:${rem.toFixed(2)}%;background:${barColor}"></div>`;
           let splitHint = `<span>${esc(p.cadence === '5h' ? t.rolling5h : t.weeklyPool)}</span>`;
-          const wkRec = k === 'gemini_weekly' ? gemRec : (k === 'claude_gpt_weekly' ? cgRec : null);
+          const wkRec = (!isPartial && k === 'gemini_weekly') ? gemRec : ((!isPartial && k === 'claude_gpt_weekly') ? cgRec : null);
           if (wkRec) {
             const isPartialPool = k === 'claude_gpt_weekly'
               ? Boolean(recWk.claudeGptCoveragePartial !== undefined ? recWk.claudeGptCoveragePartial : recWk.coveragePartial)
@@ -2082,6 +2384,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           `);
         }
         grid.innerHTML = cards.length ? cards.join('') : `<div class="empty" style="grid-column:1 / -1;">${esc(t.noLivePools)}</div>`;
+      }
+
+      if (isPartial) {
+        document.getElementById('weekSinceTag').textContent = '';
+        document.getElementById('reconcileCard').innerHTML = `<div class="empty">${esc(t.loadingDetails)}</div>`;
+        const bMeta = document.getElementById('burstsMetaSub');
+        if (bMeta) bMeta.textContent = '';
+        document.getElementById('burstsFeed').innerHTML = `<div class="card empty">${esc(t.loadingDetails)}</div>`;
+        document.getElementById('periodBody').innerHTML = `<tr><td colspan="6" class="empty">${esc(t.loadingDetails)}</td></tr>`;
+        return;
       }
 
       document.getElementById('weekSinceTag').textContent =
@@ -2216,7 +2528,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const legItems = [];
       if (showGem) {
         legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-local)"></i>${esc(t.gemWeekTitle)}</span>`);
-        legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-g5)"></i>${esc(localizePoolLabel('gemini_5h', 'Gemini 5h'))}</span>`);
       }
       if (showCg) {
         legItems.push(`<span class="leg-item"><i class="leg-dot" style="background:var(--um-cg)"></i>${esc(t.cgWeekTitle)}</span>`);
@@ -2234,17 +2545,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const remOf = v => Math.max(0, Math.min(100, 100 - Number(v || 0)));
       series = series.map(p => Object.assign({}, p, {
         gw: remOf(p.gw),
-        g5: remOf(p.g5),
         cw: remOf(p.cw),
         rawGw: remOf(p.rawGw),
-        rawG5: remOf(p.rawG5),
         rawCw: remOf(p.rawCw)
       }));
       const tMin = series[0].ts;
       const tMax = Math.max(tMin + 60, series[series.length - 1].ts);
       let minRem = 100;
       for (const p of series) {
-        if (showGem) minRem = Math.min(minRem, p.gw, p.g5, showRawNoise ? Math.min(p.rawGw, p.rawG5) : 100);
+        if (showGem) minRem = Math.min(minRem, p.gw, showRawNoise ? p.rawGw : 100);
         if (showCg) minRem = Math.min(minRem, p.cw, showRawNoise ? p.rawCw : 100);
       }
       const yMin = minRem >= 50 ? Math.max(0, Math.floor((minRem - 5) / 10) * 10) : 0;
@@ -2340,7 +2649,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const xLabels = [0, 0.5, 1].map(f => {
         const idx = Math.min(series.length - 1, Math.round(f * (series.length - 1)));
         const p = series[idx];
-        const lbl = currentWindow === '7d' ? p.iso.slice(5, 10) : p.iso.slice(11, 16);
+        const isMultiDay = (tMax - tMin) > 36 * 3600;
+        const lbl = isMultiDay ? p.iso.slice(5, 10) : p.iso.slice(11, 16);
         const x = xOf(p.ts);
         const anchor = f === 0 ? 'start' : (f === 1 ? 'end' : 'middle');
         return `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="${anchor}" font-size="9.5" font-family="var(--um-mono)" fill="var(--um-muted)">${esc(lbl)}</text>`;
@@ -2364,12 +2674,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         pathsSvg += `<path d="${cwP.lineD}" fill="none" stroke="var(--um-cg)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />`;
       }
       if (showGem) {
-        const g5P = buildPaths('g5', 'resetG5', false);
         const gwP = buildPaths('gw', 'resetGw', true);
         if (gwP.areaD) pathsSvg += `<path d="${gwP.areaD}" fill="url(#gradGem)" />`;
-        if (g5P.bridgeD) pathsSvg += `<path d="${g5P.bridgeD}" fill="none" stroke="var(--um-g5)" stroke-width="1.1" stroke-dasharray="2,4" opacity="0.50" />`;
         if (gwP.bridgeD) pathsSvg += `<path d="${gwP.bridgeD}" fill="none" stroke="var(--um-local)" stroke-width="1.3" stroke-dasharray="2,4" opacity="0.60" />`;
-        pathsSvg += `<path d="${g5P.lineD}" fill="none" stroke="var(--um-g5)" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" opacity="0.9" />`;
         pathsSvg += `<path d="${gwP.lineD}" fill="none" stroke="var(--um-local)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" />`;
       }
 
@@ -2398,7 +2705,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         ${pathsSvg}
         <line id="lineCross" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--um-fg)" stroke-width="1" stroke-dasharray="2,2" opacity="0.5" visibility="hidden" />
         <circle id="dotGw" r="3.8" fill="var(--um-local)" stroke="var(--um-bg)" stroke-width="1.5" visibility="hidden" />
-        <circle id="dotG5" r="3.2" fill="var(--um-g5)" stroke="var(--um-bg)" stroke-width="1.3" visibility="hidden" />
         <circle id="dotCw" r="3.6" fill="var(--um-cg)" stroke="var(--um-bg)" stroke-width="1.5" visibility="hidden" />
         ${xLabels}
       `;
@@ -2406,7 +2712,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const cross = svg.getElementById('lineCross');
       const dGw = svg.getElementById('dotGw');
-      const dG5 = svg.getElementById('dotG5');
       const dCw = svg.getElementById('dotCw');
 
       const handleMove = clientX => {
@@ -2426,9 +2731,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
         if (showGem) {
           dGw.setAttribute('cx', cx.toFixed(1)); dGw.setAttribute('cy', yOf(best.gw).toFixed(1)); dGw.setAttribute('visibility', 'visible');
-          dG5.setAttribute('cx', cx.toFixed(1)); dG5.setAttribute('cy', yOf(best.g5).toFixed(1)); dG5.setAttribute('visibility', 'visible');
         } else {
-          dGw.setAttribute('visibility', 'hidden'); dG5.setAttribute('visibility', 'hidden');
+          dGw.setAttribute('visibility', 'hidden');
         }
         if (showCg) {
           dCw.setAttribute('cx', cx.toFixed(1)); dCw.setAttribute('cy', yOf(best.cw).toFixed(1)); dCw.setAttribute('visibility', 'visible');
@@ -2440,7 +2744,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         tip.innerHTML = `
           <div class="tt-time"><span>${esc(best.iso.slice(5, 19))}</span><span style="color:var(--um-muted)">${esc(st)}</span></div>
           ${showGem ? `<div class="tt-row"><span style="color:var(--um-local)">Gem Wk</span><span>${esc(t.remWord)} ${best.gw.toFixed(2)}%${esc(fmtNegDelta(best.dgw))}</span></div>` : ''}
-          ${showGem ? `<div class="tt-row"><span style="color:var(--um-g5)">Gem 5h</span><span>${esc(t.remWord)} ${best.g5.toFixed(2)}%${esc(fmtNegDelta(best.dg5))}</span></div>` : ''}
           ${showCg ? `<div class="tt-row"><span style="color:var(--um-cg)">C/G Wk</span><span>${esc(t.remWord)} ${best.cw.toFixed(2)}%${esc(fmtNegDelta(best.dcw))}</span></div>` : ''}
         `;
         tip.classList.add('show');
@@ -2458,7 +2761,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       svg.addEventListener('mouseleave', () => {
         cross.setAttribute('visibility', 'hidden');
         dGw.setAttribute('visibility', 'hidden');
-        dG5.setAttribute('visibility', 'hidden');
         dCw.setAttribute('visibility', 'hidden');
         tip.classList.remove('show');
       });
@@ -2471,7 +2773,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       Array.from(host.querySelectorAll('svg, .empty')).forEach(el => el.remove());
 
       const isGw = barPoolMode === 'gw';
-      document.getElementById('barTitle').textContent = currentWindow === '7d'
+      const isDailyWin = buckets && buckets.length > 0
+        ? String(buckets[0].key || '').length === 10
+        : (currentWindow !== '24h' && currentWindow !== 'today');
+      document.getElementById('barTitle').textContent = isDailyWin
         ? (isGw ? t.barDayGem : t.barDayCg)
         : (isGw ? t.barHourGem : t.barHourCg);
 
@@ -2569,7 +2874,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function renderChangesTable(d) {
       const t = T();
       const m = d.monitor || {};
-      const chgs = m.recentChanges || [];
+      const chgs = (m.recentChanges || []).filter(r => (
+        r.kind === 'reset' || Number(r.dgw || 0) >= 0.0005 || Number(r.dcw || 0) >= 0.0005
+      ));
       const filtered = chgs.filter(r => {
         if (chgFilter === 'ext') return r.kind === 'idle' || r.kind === 'offline';
         if (chgFilter === 'reset') return r.kind === 'reset';
@@ -2577,25 +2884,66 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       });
       document.getElementById('changesBody').innerHTML = filtered.length ? filtered.map(r => {
         const badgeCls = r.kind === 'offline' ? 'off' : (r.kind === 'idle' ? 'ext' : (r.kind === 'reset' ? 'danger' : 'local'));
-        const g5Rem = Math.max(0, 100 - Number(r.g5 || 0));
         const gwRem = Math.max(0, 100 - Number(r.gw || 0));
         const cwRem = Math.max(0, 100 - Number(r.cw || 0));
         return `
           <tr>
             <td>${esc(r.iso.slice(5, 19))}</td>
-            <td class="num">${g5Rem.toFixed(1)}%${esc(fmtNegDelta(r.dg5))}</td>
             <td class="num">${gwRem.toFixed(1)}%${esc(fmtNegDelta(r.dgw))}</td>
             <td class="num">${cwRem.toFixed(1)}%${esc(fmtNegDelta(r.dcw))}</td>
             <td><span class="pill ${badgeCls}">${esc(localizeChangeTag(r))}</span></td>
           </tr>
         `;
-      }).join('') : `<tr><td colspan="5" class="empty">${esc(t.noChanges)}</td></tr>`;
+      }).join('') : `<tr><td colspan="4" class="empty">${esc(t.noChanges)}</td></tr>`;
+    }
+
+    function todayDateStr() {
+      const now = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    }
+
+    function dateStrToStartTs(s) {
+      if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+      const [y, m, d] = s.split('-').map(Number);
+      return Math.floor(new Date(y, m - 1, d, 0, 0, 0).getTime() / 1000);
+    }
+
+    function dateStrToEndTs(s) {
+      if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+      if (s >= todayDateStr()) return null;
+      const [y, m, d] = s.split('-').map(Number);
+      return Math.floor(new Date(y, m - 1, d, 23, 59, 59).getTime() / 1000);
+    }
+
+    function syncCustomDateRow(rowId, startId, endId, isCustom, startVal, endVal, earliestDate) {
+      const row = document.getElementById(rowId);
+      if (row) row.classList.toggle('show', Boolean(isCustom));
+      const sEl = document.getElementById(startId);
+      const eEl = document.getElementById(endId);
+      const today = todayDateStr();
+      if (sEl) {
+        if (earliestDate) sEl.min = earliestDate;
+        sEl.max = today;
+        if (startVal) sEl.value = startVal;
+      }
+      if (eEl) {
+        if (earliestDate) eEl.min = earliestDate;
+        eEl.max = today;
+        if (endVal) eEl.value = endVal;
+      }
     }
 
     function renderMonitor(d) {
       const t = T();
       const m = d.monitor || {};
       const liveOv = d.liveOverlay || {};
+      const wr = m.windowRange || {};
+      if (currentWindow === 'custom') {
+        if (!monStartDate && (wr.startDate || wr.earliestDate)) monStartDate = wr.startDate || wr.earliestDate;
+        if (!monEndDate && wr.endDate) monEndDate = wr.endDate;
+      }
+      syncCustomDateRow('monCustomRow', 'monDateStart', 'monDateEnd', currentWindow === 'custom', monStartDate, monEndDate, wr.earliestDate);
       document.getElementById('chgMeta').textContent = t.filteredNoise(m.rollbackCountWin || 0);
       const hintEl = document.getElementById('barOverlayHint');
       if (hintEl) {
@@ -2654,6 +3002,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     function renderLedger(d) {
       const t = T();
+      document.querySelectorAll('#ledgerWinGroup button').forEach(b => {
+        b.classList.toggle('active', b.dataset.lwin === ledgerWindow);
+      });
+      const lr = d.ledgerRange || {};
+      if (ledgerWindow === 'custom') {
+        if (!ledStartDate && (lr.startDate || lr.earliestDate)) ledStartDate = lr.startDate || lr.earliestDate;
+        if (!ledEndDate && lr.endDate) ledEndDate = lr.endDate;
+      }
+      syncCustomDateRow('ledCustomRow', 'ledDateStart', 'ledDateEnd', ledgerWindow === 'custom', ledStartDate, ledEndDate, lr.earliestDate);
+      const lSum = d.ledgerSummary || {};
+      const sumTag = document.getElementById('ledgerSumTag');
+      if (sumTag) {
+        const totWk = Number(lSum.estGw || 0) + Number(lSum.estCg || 0);
+        sumTag.textContent = (lSum.turns || lSum.steps)
+          ? t.ledgerSummaryLine(lSum.turns || 0, lSum.steps || 0, fmtTok(lSum.totalTok || 0), fmtSpend(totWk, 2))
+          : '';
+      }
       const isTokSort = modelSortMode === 'token';
       const modelsSubEl = document.getElementById('modelsMetaSub');
       if (modelsSubEl) {
@@ -2744,6 +3109,92 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }).join('') : `<tr><td colspan="7" class="empty">${esc(t.noTurns)}</td></tr>`;
     }
 
+    function splitModelTier(modelName) {
+      const s = String(modelName || '');
+      const m = s.match(/^(.*?)-(tiered-(?:minimal|low|medium|high|xhigh|max|thinking)|minimal|low|medium|high|xhigh|max|thinking)$/i);
+      if (m && m[1]) return { base: m[1], tier: m[2].toLowerCase() };
+      return { base: s, tier: '' };
+    }
+
+    function fmtRatePct(v, prefix = '') {
+      if (v === null || v === undefined || Number.isNaN(Number(v))) return '-';
+      const n = Number(v);
+      if (Math.abs(n) < 1e-6) return `${prefix}0%`;
+      if (Math.abs(n) >= 1) return `${prefix}${n.toFixed(2)}%`;
+      const raw = Math.abs(n) >= 0.1 ? n.toFixed(3) : n.toFixed(4);
+      let trimmed = raw.replace(/0+$/, '');
+      const dec = trimmed.split('.')[1] || '';
+      if (dec.length < 2) trimmed = n.toFixed(2);
+      return `${prefix}${trimmed}%`;
+    }
+
+    function rateTriple(r) {
+      const base = (r && r.rateWeekly !== null && r.rateWeekly !== undefined) ? Number(r.rateWeekly) : null;
+      const rIn = (r && r.rateIn !== null && r.rateIn !== undefined) ? Number(r.rateIn) : base;
+      const rCache = (r && r.rateCache !== null && r.rateCache !== undefined) ? Number(r.rateCache) : (base !== null ? base * 0.05 : null);
+      const rOut = (r && r.rateOut !== null && r.rateOut !== undefined) ? Number(r.rateOut) : (base !== null ? base * 5.0 : null);
+      return { rIn, rCache, rOut };
+    }
+
+    function buildGroupedModelRates(rateList) {
+      const order = [];
+      const byBase = new Map();
+      for (const r of (rateList || [])) {
+        const sp = splitModelTier(r.model);
+        let grp = byBase.get(sp.base);
+        if (!grp) {
+          grp = { base: sp.base, items: [] };
+          byBase.set(sp.base, grp);
+          order.push(grp);
+        }
+        grp.items.push(Object.assign({}, r, { tier: sp.tier }));
+      }
+      return order.map(grp => {
+        if (grp.items.length < 2) {
+          return { isGroup: false, base: grp.base, item: grp.items[0] };
+        }
+        const triples = grp.items.map(rateTriple);
+        const ins = triples.map(x => x.rIn).filter(v => v !== null && Number.isFinite(v));
+        const caches = triples.map(x => x.rCache).filter(v => v !== null && Number.isFinite(v));
+        const outs = triples.map(x => x.rOut).filter(v => v !== null && Number.isFinite(v));
+        const allRated = ins.length === grp.items.length && ins.length > 0;
+        let sameRates = false;
+        let avgIn = null, avgCache = null, avgOut = null;
+        if (ins.length > 0) {
+          const minR = Math.min(...ins);
+          const maxR = Math.max(...ins);
+          const tol = Math.max(0.005, 0.01 * maxR);
+          sameRates = allRated && (maxR - minR) <= tol;
+          avgIn = ins.reduce((a, b) => a + b, 0) / ins.length;
+          avgCache = caches.length ? (caches.reduce((a, b) => a + b, 0) / caches.length) : avgIn * 0.05;
+          avgOut = outs.length ? (outs.reduce((a, b) => a + b, 0) / outs.length) : avgIn * 5.0;
+        }
+        const totalSamples = grp.items.reduce((s, x) => s + Number(x.samples || 0), 0);
+        const hasCal = grp.items.some(x => x.rateKind === 'calibrated');
+        const hasSib = grp.items.some(x => x.rateKind === 'sibling');
+        const hasPre = grp.items.some(x => x.rateKind === 'preset');
+        const aggKind = hasCal ? 'calibrated' : (hasSib ? 'sibling' : (hasPre ? 'preset' : 'pending'));
+        return {
+          isGroup: true,
+          base: grp.base,
+          items: grp.items,
+          sameRates,
+          avgIn,
+          avgCache,
+          avgOut,
+          totalSamples,
+          aggKind,
+        };
+      });
+    }
+
+    function fmtRateStatusPill(rateKind, samples, t) {
+      if (rateKind === 'calibrated') return `<span class="pill ok">${esc(t.rateCalibrated(samples || 0))}</span>`;
+      if (rateKind === 'sibling') return `<span class="pill local">${esc(t.rateSibling)}</span>`;
+      if (rateKind === 'preset') return `<span class="pill warn">${esc(t.ratePresetBadge)}</span>`;
+      return `<span class="pill">${esc(t.ratePendingBadge)}</span>`;
+    }
+
     function renderSettingsDiag(d) {
       const t = T();
       const diag = d.diagnostics || {};
@@ -2753,9 +3204,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const gR = diag.geminiRatio || { ratio: 4.0, samples: 0, calibrated: false };
       const cR = diag.cgRatio || { ratio: 4.0, samples: 0, calibrated: false };
       const poolsTxt = (diag.poolKeys && diag.poolKeys.length) ? diag.poolKeys.join(', ') : '-';
+      const acctInfo = d.account || {};
+      const legBoundId = acctInfo.legacyAccountId || '';
+      const legBoundObj = legBoundId ? (acctInfo.accounts || []).find(a => a.accountId === legBoundId) : null;
+      const unclaimBtn = document.getElementById('btnUnclaimLegacy');
+      if (unclaimBtn) unclaimBtn.hidden = !legBoundId;
       const rows = [
-        [t.diagVer, `v${diag.version || '0.3.1'}`],
+        [t.diagVer, `v${diag.version || '0.4.0'}`],
         [t.diagAppVer, diag.appVersion ? `v${diag.appVersion}${diag.appVersionSince ? ' (' + diag.appVersionSince.slice(5, 16) + ')' : ''}` : '-'],
+        [t.diagAccount, `${diag.accountLabel || diag.accountId || '-'}${diag.planName || diag.plan ? ' (' + (diag.planName || diag.plan) + ')' : ''}`],
+        [t.diagAccountsCount, String(diag.accountCount || 0)],
+        ...(legBoundId ? [[t.diagLegacyBound, (legBoundObj && legBoundObj.label) ? `${legBoundObj.label} (${legBoundId})` : legBoundId]] : []),
         [t.diagBill, `${diag.billingMode || '-'}${diag.plan ? ' (' + diag.plan + ')' : ''}`],
         [t.diagPreset, t.diagPresetVal(activePreset)],
         [t.diagRatioGem, t.diagCal(Number(gR.ratio || 4).toFixed(2), gR.samples || 0, gR.calibrated)],
@@ -2772,18 +3231,182 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <span class="diag-v">${esc(v)}</span>
         </div>
       `).join('');
+
+      const ratesEl = document.getElementById('ratesBody');
+      if (ratesEl) {
+        const groups = buildGroupedModelRates(Array.isArray(diag.modelRates) ? diag.modelRates : []);
+        if (!groups.length) {
+          ratesEl.innerHTML = `<tr><td colspan="5" class="empty">${esc(t.noRates)}</td></tr>`;
+          return;
+        }
+        const outRows = [];
+        for (const g of groups) {
+          if (!g.isGroup) {
+            const r = g.item;
+            const tr = rateTriple(r);
+            const shiftTip = (r.rateShifted && r.prevRateWeekly !== null && r.prevRateWeekly !== undefined)
+              ? t.ratePrev(Number(r.prevRateWeekly).toFixed(2))
+              : '';
+            outRows.push(`
+              <tr>
+                <td style="font-family:var(--um-mono);font-weight:600" title="${esc(r.model + shiftTip)}">${esc(r.model)}</td>
+                <td class="num" title="${esc(shiftTip)}">${esc(tr.rIn !== null ? fmtRatePct(tr.rIn) : t.pendingCal)}</td>
+                <td class="num">${esc(tr.rCache !== null ? fmtRatePct(tr.rCache) : '-')}</td>
+                <td class="num">${esc(tr.rOut !== null ? fmtRatePct(tr.rOut) : '-')}</td>
+                <td>${fmtRateStatusPill(r.rateKind, r.samples, t)}</td>
+              </tr>
+            `);
+            continue;
+          }
+          const defaultExp = !g.sameRates;
+          const isExp = ratesToggleOverride.has(g.base) ? ratesToggleOverride.get(g.base) : defaultExp;
+          const pfx = g.sameRates ? '' : '~';
+          const avgBadge = (!g.sameRates && g.avgIn !== null) ? `<span class="rate-tier-cnt">${esc(t.rateAvgTag)}</span>` : '';
+          outRows.push(`
+            <tr class="rate-group-row" data-rate-group="${esc(g.base)}" data-default-exp="${defaultExp ? '1' : '0'}">
+              <td style="font-family:var(--um-mono);font-weight:600">
+                <span class="rate-caret">${isExp ? '▾' : '▸'}</span>${esc(g.base)}<span class="rate-tier-cnt">(${esc(t.rateTierCount(g.items.length))})</span>${avgBadge}
+              </td>
+              <td class="num">${esc(g.avgIn !== null ? fmtRatePct(g.avgIn, pfx) : t.pendingCal)}</td>
+              <td class="num">${esc(g.avgCache !== null ? fmtRatePct(g.avgCache, pfx) : '-')}</td>
+              <td class="num">${esc(g.avgOut !== null ? fmtRatePct(g.avgOut, pfx) : '-')}</td>
+              <td>${fmtRateStatusPill(g.aggKind, g.totalSamples, t)}</td>
+            </tr>
+          `);
+          if (isExp) {
+            for (const r of g.items) {
+              const tr = rateTriple(r);
+              const shiftTip = (r.rateShifted && r.prevRateWeekly !== null && r.prevRateWeekly !== undefined)
+                ? t.ratePrev(Number(r.prevRateWeekly).toFixed(2))
+                : '';
+              outRows.push(`
+                <tr class="rate-child-row">
+                  <td class="rate-child-model" title="${esc(r.model + shiftTip)}">${esc(r.tier ? '-' + r.tier : r.model)}</td>
+                  <td class="num" title="${esc(shiftTip)}">${esc(tr.rIn !== null ? fmtRatePct(tr.rIn) : t.pendingCal)}</td>
+                  <td class="num">${esc(tr.rCache !== null ? fmtRatePct(tr.rCache) : '-')}</td>
+                  <td class="num">${esc(tr.rOut !== null ? fmtRatePct(tr.rOut) : '-')}</td>
+                  <td>${fmtRateStatusPill(r.rateKind, r.samples, t)}</td>
+                </tr>
+              `);
+            }
+          }
+        }
+        ratesEl.innerHTML = outRows.join('');
+      }
+    }
+
+    function fmtAccountOptionLabel(a, t) {
+      const base = a.isLegacy ? t.acctLegacy : (a.label || a.accountId);
+      const tier = a.planName || a.plan || '';
+      const parts = [base];
+      if (tier && !a.isLegacy) parts.push(tier);
+      if (a.isLive) parts.push(t.acctActiveTag);
+      return parts.join(' · ');
+    }
+
+    function fmtShortUpdatedIso(isoStr) {
+      if (!isoStr) return '-';
+      const s = String(isoStr).replace('T', ' ');
+      if (s.length >= 19) return s.slice(5, 19);
+      if (s.length >= 16) return s.slice(5, 16);
+      return s;
+    }
+
+    function fmtUpdatedMeta(d, t) {
+      const acct = (d && d.account) || {};
+      const suffix = (d && d.fromCache) ? t.syncingSuffix : '';
+      if (acct.isViewingActive === false) {
+        const lastIso = (d && d.live && d.live.updatedAt) || acct.lastSeenIso || '';
+        return t.lastUpdatedAt(fmtShortUpdatedIso(lastIso)) + suffix;
+      }
+      if (d && d.fromCache) {
+        const srcIso = (d.partial && d.live && d.live.updatedAt) || d.generatedAt || '';
+        const s = String(srcIso).replace('T', ' ');
+        const tm = s.length >= 19 ? s.slice(11, 19) : s;
+        return t.updatedAt(tm) + suffix;
+      }
+      return t.updatedAt(((d && d.generatedAt) || '').slice(11, 19));
+    }
+
+    function renderAccountBar(d) {
+      const t = T();
+      const acct = d.account || {};
+      const list = Array.isArray(acct.accounts) ? acct.accounts : [];
+      const barEl = document.getElementById('accountBar');
+      const selEl = document.getElementById('accountSelect');
+      const dotEl = document.getElementById('acctDot');
+      const pillEl = document.getElementById('acctPlanPill');
+      const claimBtn = document.getElementById('btnClaimLegacy');
+      const backBtn = document.getElementById('btnAcctBackLive');
+      const bannerEl = document.getElementById('acctHistBanner');
+      const remTitleEl = document.getElementById('secRemTitle');
+      const isViewingActive = acct.isViewingActive !== false;
+
+      if (remTitleEl) remTitleEl.textContent = isViewingActive ? t.secRem : t.secRemHistTitle;
+      if (!barEl || !selEl) return;
+
+      const showBar = list.length > 0;
+      barEl.hidden = !showBar;
+      if (dotEl) {
+        dotEl.className = 'acct-dot ' + (isViewingActive ? 'live' : 'hist');
+      }
+      if (pillEl) {
+        const tierTxt = acct.planName || acct.plan || acct.billingMode || '';
+        pillEl.textContent = tierTxt || '-';
+        pillEl.hidden = !tierTxt;
+      }
+      if (claimBtn) {
+        const hasRealTarget = Boolean(
+          (acct.selectedId && acct.selectedId !== 'legacy') ||
+          (acct.activeId && acct.activeId !== 'legacy')
+        );
+        claimBtn.hidden = !(acct.hasUnclaimedLegacy && hasRealTarget);
+      }
+      if (backBtn) backBtn.hidden = isViewingActive;
+
+      const activeObj = list.find(a => a.isLive || a.accountId === acct.activeId);
+      const autoLbl = activeObj ? (activeObj.isLegacy ? t.acctLegacy : (activeObj.label || activeObj.accountId)) : '';
+      const opts = [`<option value="auto">${esc(t.acctAuto(autoLbl))}</option>`];
+      for (const a of list) {
+        opts.push(`<option value="${esc(a.accountId)}">${esc(fmtAccountOptionLabel(a, t))}</option>`);
+      }
+      selEl.innerHTML = opts.join('');
+      const hasSel = selectedAccountId === 'auto' || list.some(a => a.accountId === selectedAccountId);
+      selEl.value = hasSel ? selectedAccountId : 'auto';
+
+      if (bannerEl) {
+        if (!isViewingActive && activeObj) {
+          const curDesc = fmtAccountOptionLabel(activeObj, t);
+          bannerEl.textContent = t.acctHistBanner(curDesc);
+          bannerEl.hidden = false;
+        } else {
+          bannerEl.hidden = true;
+          bannerEl.textContent = '';
+        }
+      }
+    }
+
+    function renderActiveTabFromLatest() {
+      if (!latestData) return;
+      if (activeTab === 'overview') {
+        renderOverview(latestData);
+      } else if (activeTab === 'monitor') {
+        if (fullHydrated) renderMonitor(latestData);
+      } else if (activeTab === 'ledger') {
+        if (fullHydrated) renderLedger(latestData);
+      } else if (activeTab === 'settings') {
+        if (fullHydrated) renderSettingsDiag(latestData);
+      }
     }
 
     function renderAllFromLatest() {
       const t = T();
       if (latestData) {
-        document.getElementById('metaLine').textContent = t.updatedAt(latestData.generatedAt.slice(11, 19));
-        renderOverview(latestData);
-        renderMonitor(latestData);
-        renderLedger(latestData);
-        renderSettingsDiag(latestData);
+        document.getElementById('metaLine').textContent = fmtUpdatedMeta(latestData, t);
+        renderAccountBar(latestData);
+        renderActiveTabFromLatest();
       }
-      if (sessOverviewData) renderSessionsPane(sessOverviewData);
+      if (activeTab === 'sessions' && sessOverviewData) renderSessionsPane(sessOverviewData);
     }
 
     async function postSessionApi(path, fallbackAction, body = {}) {
@@ -2931,7 +3554,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const tm = ch.tree || {};
         const hitStr = tm.cacheHitPct !== null && tm.cacheHitPct !== undefined ? `${Number(tm.cacheHitPct).toFixed(1)}%` : '-';
         const shareOfParent = parentTreeWk > 1e-9 ? `${(100 * (tm.weeklyPct || 0) / parentTreeWk).toFixed(1)}%` : '';
-        const rolePill = ch.agentName ? `<span class="pill off">${esc(ch.agentName)}</span>` : '';
+        const rolePill = ch.agentName ? `<span class="pill">${esc(ch.agentName)}</span>` : '';
         const chainPill = ch.linkSource === 'transcript' ? `<span class="pill local">${esc(t.sessChainTag)}</span>` : '';
         const qSpend = tm.weeklyPct > 1e-6 ? fmtSpend(tm.weeklyPct, 4) : (tm.uncalibratedTok > 0 ? t.pendingCal : fmtSpend(0, 4));
         const hasGrandChildren = (ch.children || []).length > 0;
@@ -2954,7 +3577,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <div class="sess-right">
                 <div class="sess-cost">
                   <div class="sess-cost-main">${esc(qSpend)}${shareOfParent ? ` <span class="sess-cost-sub">(${esc(shareOfParent)})</span>` : ''}</div>
-                  <div class="sess-cost-sub">5h ${esc(fmtSpend(tm.fiveHPct || 0, 3))}</div>
                 </div>
                 <button class="btn btn-xs" data-toggle-detail="${esc(ch.id)}">${esc(isDetOpen ? t.sessDetailHideBtn : t.sessDetailBtn)}</button>
               </div>
@@ -2979,7 +3601,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const t = T();
       if (!d || !d.ok) return;
 
-      document.getElementById('sessMetaLine').textContent = `${t.updatedAt((d.generatedAt || '').slice(11, 19))} · ${d.windowSinceIso || '-'}`;
+      if (sessWindow === 'custom') {
+        if (!sessStartDate && (d.windowStartDate || d.earliestDate)) sessStartDate = d.windowStartDate || d.earliestDate;
+        if (!sessEndDate && d.windowEndDate) sessEndDate = d.windowEndDate;
+      }
+      syncCustomDateRow('sessCustomRow', 'sessDateStart', 'sessDateEnd', sessWindow === 'custom', sessStartDate, sessEndDate, d.earliestDate);
+      const sessUpdTxt = (latestData && latestData.account && latestData.account.isViewingActive === false)
+        ? fmtUpdatedMeta(latestData, t)
+        : t.updatedAt((d.generatedAt || '').slice(11, 19));
+      document.getElementById('sessMetaLine').textContent = `${sessUpdTxt} · ${d.windowSinceIso || '-'}`;
       const sum = d.summary || {};
       const cal = d.calibration || {};
       const rec = d.reconciliation || {};
@@ -2990,11 +3620,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       let recMain = '-';
       let recSub = t.sessCardRecNoLedger;
+      let showRecNote = false;
       if (rec.ledgerLocalEstGw !== null && rec.ledgerLocalEstGw !== undefined) {
         const diffVal = Number(rec.diffGw || 0);
         const diffStr = `${diffVal >= 0 ? '+' : '-'}${Math.abs(diffVal).toFixed(4)}%`;
         recMain = diffStr;
-        recSub = `${t.sessCardRecDiff(fmtSpend(rec.ledgerLocalEstGw, 4), diffStr)} · ${t.sessRecNote}`;
+        recSub = t.sessCardRecDiff(fmtSpend(rec.ledgerLocalEstGw, 4), diffStr);
+        showRecNote = Math.abs(diffVal) >= 0.005;
       }
 
       document.getElementById('sessSummaryGrid').innerHTML = `
@@ -3005,7 +3637,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="card sess-sum-card">
           <div class="sess-sum-lbl">${esc(t.sessCardSpend)}</div>
-          <div class="sess-sum-val">${esc(fmtSpend(sum.weeklyPct || 0, 4))} <span class="sess-sum-sub">(5h ${esc(fmtSpend(sum.fiveHPct || 0, 2))})</span></div>
+          <div class="sess-sum-val">${esc(fmtSpend(sum.weeklyPct || 0, 4))}</div>
           <div class="sess-sum-sub">${esc(spendSub)}</div>
         </div>
         <div class="card sess-sum-card">
@@ -3019,6 +3651,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div class="sess-sum-sub">${esc(recSub)}</div>
         </div>
       `;
+      const recHintEl = document.getElementById('sessRecHint');
+      if (recHintEl) {
+        recHintEl.textContent = showRecNote ? t.sessRecNote : '';
+        recHintEl.style.display = showRecNote ? 'block' : 'none';
+      }
 
       // Populate project dropdown dynamically while preserving active selection
       const projects = Array.isArray(d.projects) ? d.projects : [];
@@ -3036,17 +3673,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       projHost.innerHTML = projects.length ? projects.slice(0, 8).map(p => {
         const isAct = sessProject === p.project;
         const pct = Math.max(0, Math.min(100, Number(p.sharePct || 0)));
-        const rightTxt = p.weeklyPct > 1e-5
-          ? `${fmtSpend(p.weeklyPct, 4)} (${pct.toFixed(1)}%)`
-          : `${fmtTok(p.totTok)} (${pct.toFixed(1)}%)`;
+        const primaryTxt = p.weeklyPct > 1e-5 ? fmtSpend(p.weeklyPct, 4) : fmtTok(p.totTok);
         return `
           <div class="proj-chip-row${isAct ? ' active' : ''}" data-proj-filter="${esc(p.project)}">
             <div class="proj-top">
-              <span style="font-weight:600">${esc(fmtProjName(p.project))}</span>
-              <span style="font-family:var(--um-mono);font-weight:700">${esc(rightTxt)}</span>
+              <span class="mbar-name">${esc(fmtProjName(p.project))}</span>
+              <span style="font-family:var(--um-mono);font-weight:700">${esc(primaryTxt)} <span style="color:var(--um-muted);font-weight:400">(${pct.toFixed(1)}%)</span></span>
             </div>
             <div class="proj-track"><div class="proj-fill" style="width:${(pct > 0 ? Math.max(1.5, pct) : 0).toFixed(1)}%"></div></div>
-            <div class="sess-meta-line" style="margin-top:3px;">
+            <div class="mbar-sub">
               <span>${esc(t.sessProjMeta(p.sessions, p.subagents, p.steps, fmtTok(p.totTok)))}</span>
             </div>
           </div>
@@ -3071,17 +3706,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           ? `<span class="pill warn">${esc(t.sessUncalMark)}</span>`
           : '';
         const subShareBadge = (tm.subagentSharePct || 0) > 0.1
-          ? `<span class="pill off">${esc(t.sessSubSharePill(Number(tm.subagentSharePct).toFixed(1)))}</span>`
+          ? `<span class="pill">${esc(t.sessSubSharePill(Number(tm.subagentSharePct).toFixed(1)))}</span>`
           : '';
+        const dispTitle = s.isSyntheticGroup ? t.sessBgGroupTitle(fmtProjName(s.projectName)) : s.title;
 
         return `
           <div class="sess-card">
             <div class="sess-head">
               <div class="sess-title-line">
                 ${chCount > 0 ? `<button class="btn btn-xs" data-toggle-expand="${esc(s.id)}">${isExp ? '▾' : '▸'} ${esc(t.sessSubBadge(tm.activeDescendantCount || chCount))}</button>` : ''}
-                ${s.isSyntheticGroup ? `<span class="pill off">${esc(t.sessBgGroupBadge)}</span>` : ''}
-                <span class="pill local">${esc(fmtProjName(s.projectName))}</span>
-                <span class="sess-title">${esc(s.isSyntheticGroup ? t.sessBgGroupTitle(fmtProjName(s.projectName)) : s.title)}</span>
+                ${s.isSyntheticGroup ? `<span class="pill">${esc(t.sessBgGroupBadge)}</span>` : ''}
+                <span class="sess-title">${esc(dispTitle)}</span>
                 <span class="sess-id">[${esc(s.shortId)}]</span>
                 ${subShareBadge}
                 ${uncalBadge}
@@ -3089,13 +3724,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <div class="sess-right">
                 <div class="sess-cost">
                   <div class="sess-cost-main">${esc(qSpend)}</div>
-                  <div class="sess-cost-sub">5h ${esc(fmtSpend(tm.fiveHPct || 0, 2))}</div>
                 </div>
                 <button class="btn btn-xs" data-toggle-detail="${esc(s.id)}">${esc(isDetOpen ? t.sessDetailHideBtn : t.sessDetailBtn)}</button>
               </div>
             </div>
             <div class="sess-meta-line">
-              <span>${esc(s.mainModel || '-')} · ${esc(t.sessStepsHit(tm.steps || 0, fmtTok(tm.totTok || 0), hitStr))}</span>
+              <span>${esc(fmtProjName(s.projectName))} · ${esc(s.mainModel || '-')} · ${esc(t.sessStepsHit(tm.steps || 0, fmtTok(tm.totTok || 0), hitStr))}</span>
               <span>${esc(s.winLastIso || '-')}</span>
             </div>
             ${detHtml}
@@ -3116,16 +3750,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       try {
         const data = await postSessionApi('/api/sessions', 'sessions_overview', {
           window: sessWindow,
+          sinceTs: sessWindow === 'custom' ? dateStrToStartTs(sessStartDate) : null,
+          untilTs: sessWindow === 'custom' ? dateStrToEndTs(sessEndDate) : null,
           project: sessProject,
           query: sessQuery,
           sortBy: sessSortBy,
           limit: 50,
           groupOrphans: sessGroupOrphans,
+          accountId: selectedAccountId,
         });
         if (seq !== sessReqSeq) return;
         sessOverviewData = data;
         renderSessionsPane(data);
-        // Refresh any currently expanded details after full reload
         for (const openId of Array.from(sessDetailOpen)) {
           if (!sessDetailCache[openId]) {
             loadSessionDetail(openId);
@@ -3139,31 +3775,83 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     async function loadSessionDetail(convId) {
       const reqWin = sessWindow;
+      const reqStart = sessStartDate;
+      const reqEnd = sessEndDate;
       const reqOrph = sessGroupOrphans;
       try {
         const det = await postSessionApi('/api/session_detail', 'session_detail', {
           id: convId,
           window: reqWin,
+          sinceTs: reqWin === 'custom' ? dateStrToStartTs(reqStart) : null,
+          untilTs: reqWin === 'custom' ? dateStrToEndTs(reqEnd) : null,
           topSteps: 5,
           topTools: 10,
           groupOrphans: reqOrph,
+          accountId: selectedAccountId,
         });
-        if (sessWindow !== reqWin || sessGroupOrphans !== reqOrph) return;
+        if (sessWindow !== reqWin || sessStartDate !== reqStart || sessEndDate !== reqEnd || sessGroupOrphans !== reqOrph) return;
         sessDetailCache[convId] = det;
         if (sessOverviewData) renderSessionsPane(sessOverviewData);
       } catch (err) {
-        if (sessWindow !== reqWin || sessGroupOrphans !== reqOrph) return;
+        if (sessWindow !== reqWin || sessStartDate !== reqStart || sessEndDate !== reqEnd || sessGroupOrphans !== reqOrph) return;
         sessDetailCache[convId] = { ok: false, error: err.message };
         if (sessOverviewData) renderSessionsPane(sessOverviewData);
       }
     }
 
-    async function refreshAll() {
+    function _nextPaintFrame() {
+      return new Promise(resolve => {
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => setTimeout(resolve, 0));
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
+    }
+
+    async function refreshAll(opts = {}) {
       const t = T();
       const btn = document.getElementById('refreshBtn');
+      const seq = ++dashReqSeq;
+      const fastFirst = Boolean(opts && opts.fastOverviewFirst);
+      const preferCachedLive = Boolean(opts && opts.preferCachedLive);
       btn.disabled = true;
       try {
-        const data = await postApi('/api/dashboard', { window: currentWindow, recent: 25 });
+        if (fastFirst) {
+          try {
+            const ov = await postApi('/api/overview', { accountId: selectedAccountId });
+            if (seq !== dashReqSeq) return;
+            if (ov && ov.ok) {
+              if (ov.uiVersion) {
+                if (!bootUiVersion) bootUiVersion = ov.uiVersion;
+                else if (ov.uiVersion !== bootUiVersion) {
+                  window.location.reload();
+                  return;
+                }
+              }
+              latestData = ov;
+              fullHydrated = false;
+              renderAllFromLatest();
+              await _nextPaintFrame();
+              if (seq !== dashReqSeq) return;
+            }
+          } catch (_ovErr) {
+            // Fail-open: proceed directly to full dashboard fetch
+          }
+        }
+
+        const data = await postApi('/api/dashboard', {
+          window: currentWindow,
+          recent: 25,
+          sinceTs: currentWindow === 'custom' ? dateStrToStartTs(monStartDate) : null,
+          untilTs: currentWindow === 'custom' ? dateStrToEndTs(monEndDate) : null,
+          ledgerWindow,
+          ledgerSinceTs: ledgerWindow === 'custom' ? dateStrToStartTs(ledStartDate) : null,
+          ledgerUntilTs: ledgerWindow === 'custom' ? dateStrToEndTs(ledEndDate) : null,
+          accountId: selectedAccountId,
+          preferCachedLive,
+        });
+        if (seq !== dashReqSeq) return;
         if (data.uiVersion) {
           if (!bootUiVersion) bootUiVersion = data.uiVersion;
           else if (data.uiVersion !== bootUiVersion) {
@@ -3171,12 +3859,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             return;
           }
         }
+        const newAid = (data.account && data.account.selectedId) || '';
+        const switched = Boolean(lastRenderedAccountId && newAid && lastRenderedAccountId !== newAid);
+        lastRenderedAccountId = newAid;
         latestData = data;
+        fullHydrated = true;
+        if (switched) {
+          Object.keys(sessDetailCache).forEach(k => delete sessDetailCache[k]);
+          ratesToggleOverride.clear();
+          sessOverviewData = null;
+        }
         renderAllFromLatest();
+        if (switched && activeTab === 'sessions') {
+          loadSessionsData(true);
+        }
       } catch (err) {
+        if (seq !== dashReqSeq) return;
         document.getElementById('metaLine').textContent = t.refreshFail(err.message);
       } finally {
-        btn.disabled = false;
+        if (seq === dashReqSeq) btn.disabled = false;
       }
     }
 
@@ -3199,7 +3900,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const pre = document.getElementById('summaryPreview');
       toast.textContent = t.running;
       try {
-        const res = await postApi('/api/action', { action: 'export_summary', lang: effLang() });
+        const res = await postApi('/api/action', { action: 'export_summary', lang: effLang(), accountId: selectedAccountId });
         const content = res.content || '';
         pre.style.display = 'block';
         pre.textContent = content;
@@ -3235,8 +3936,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         el.classList.add('active');
         activeTab = el.dataset.tab;
         document.getElementById('pane-' + activeTab).classList.add('active');
-        if (activeTab === 'monitor' && latestData) renderMonitor(latestData);
-        if (activeTab === 'sessions') loadSessionsData(false);
+        if (activeTab === 'sessions') {
+          loadSessionsData(false);
+        } else {
+          renderActiveTabFromLatest();
+        }
       });
     });
 
@@ -3245,8 +3949,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.querySelectorAll('#sessWinGroup button').forEach(b => b.classList.remove('active'));
         el.classList.add('active');
         sessWindow = el.dataset.swin;
+        if (sessWindow === 'custom') {
+          if (!sessStartDate && sessOverviewData && sessOverviewData.earliestDate) sessStartDate = sessOverviewData.earliestDate;
+          if (!sessEndDate) sessEndDate = todayDateStr();
+        }
+        syncCustomDateRow('sessCustomRow', 'sessDateStart', 'sessDateEnd', sessWindow === 'custom', sessStartDate, sessEndDate, sessOverviewData && sessOverviewData.earliestDate);
         loadSessionsData(true);
       });
+    });
+
+    document.getElementById('sessDateStart').addEventListener('change', e => {
+      sessStartDate = String(e.target.value || '');
+      if (sessWindow === 'custom') loadSessionsData(true);
+    });
+    document.getElementById('sessDateEnd').addEventListener('change', e => {
+      sessEndDate = String(e.target.value || '');
+      if (sessWindow === 'custom') loadSessionsData(true);
+    });
+    document.getElementById('btnSessCustomAll').addEventListener('click', () => {
+      sessStartDate = (sessOverviewData && sessOverviewData.earliestDate) || '';
+      sessEndDate = todayDateStr();
+      syncCustomDateRow('sessCustomRow', 'sessDateStart', 'sessDateEnd', true, sessStartDate, sessEndDate, sessOverviewData && sessOverviewData.earliestDate);
+      loadSessionsData(true);
     });
 
     document.getElementById('sessSortSelect').addEventListener('change', e => {
@@ -3321,8 +4045,72 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.querySelectorAll('#winGroup button').forEach(b => b.classList.remove('active'));
         el.classList.add('active');
         currentWindow = el.dataset.win;
-        refreshAll();
+        const wr = (latestData && latestData.monitor && latestData.monitor.windowRange) || {};
+        if (currentWindow === 'custom') {
+          if (!monStartDate && wr.earliestDate) monStartDate = wr.earliestDate;
+          if (!monEndDate) monEndDate = todayDateStr();
+        }
+        syncCustomDateRow('monCustomRow', 'monDateStart', 'monDateEnd', currentWindow === 'custom', monStartDate, monEndDate, wr.earliestDate);
+        refreshAll({ preferCachedLive: true });
       });
+    });
+
+    document.getElementById('monDateStart').addEventListener('change', e => {
+      monStartDate = String(e.target.value || '');
+      if (currentWindow === 'custom') refreshAll({ preferCachedLive: true });
+    });
+    document.getElementById('monDateEnd').addEventListener('change', e => {
+      monEndDate = String(e.target.value || '');
+      if (currentWindow === 'custom') refreshAll({ preferCachedLive: true });
+    });
+    document.getElementById('btnMonCustomAll').addEventListener('click', () => {
+      const wr = (latestData && latestData.monitor && latestData.monitor.windowRange) || {};
+      monStartDate = wr.earliestDate || '';
+      monEndDate = todayDateStr();
+      syncCustomDateRow('monCustomRow', 'monDateStart', 'monDateEnd', true, monStartDate, monEndDate, wr.earliestDate);
+      refreshAll({ preferCachedLive: true });
+    });
+
+    document.querySelectorAll('#ledgerWinGroup button').forEach(el => {
+      el.addEventListener('click', () => {
+        document.querySelectorAll('#ledgerWinGroup button').forEach(b => b.classList.remove('active'));
+        el.classList.add('active');
+        ledgerWindow = el.dataset.lwin;
+        localStorage.setItem('um_ledger_win', ledgerWindow);
+        const lr = (latestData && latestData.ledgerRange) || {};
+        if (ledgerWindow === 'custom') {
+          if (!ledStartDate && lr.earliestDate) ledStartDate = lr.earliestDate;
+          if (!ledEndDate) ledEndDate = todayDateStr();
+        }
+        syncCustomDateRow('ledCustomRow', 'ledDateStart', 'ledDateEnd', ledgerWindow === 'custom', ledStartDate, ledEndDate, lr.earliestDate);
+        refreshAll({ preferCachedLive: true });
+      });
+    });
+
+    document.getElementById('ledDateStart').addEventListener('change', e => {
+      ledStartDate = String(e.target.value || '');
+      if (ledgerWindow === 'custom') refreshAll({ preferCachedLive: true });
+    });
+    document.getElementById('ledDateEnd').addEventListener('change', e => {
+      ledEndDate = String(e.target.value || '');
+      if (ledgerWindow === 'custom') refreshAll({ preferCachedLive: true });
+    });
+    document.getElementById('btnLedCustomAll').addEventListener('click', () => {
+      const lr = (latestData && latestData.ledgerRange) || {};
+      ledStartDate = lr.earliestDate || '';
+      ledEndDate = todayDateStr();
+      syncCustomDateRow('ledCustomRow', 'ledDateStart', 'ledDateEnd', true, ledStartDate, ledEndDate, lr.earliestDate);
+      refreshAll({ preferCachedLive: true });
+    });
+
+    document.getElementById('ratesBody').addEventListener('click', e => {
+      const row = e.target.closest('tr[data-rate-group]');
+      if (!row) return;
+      const base = row.dataset.rateGroup;
+      const defaultExp = row.dataset.defaultExp === '1';
+      const cur = ratesToggleOverride.has(base) ? ratesToggleOverride.get(base) : defaultExp;
+      ratesToggleOverride.set(base, !cur);
+      if (latestData) renderSettingsDiag(latestData);
     });
 
     document.querySelectorAll('#poolGroup button').forEach(el => {
@@ -3389,10 +4177,69 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     document.getElementById('btnBackfill').addEventListener('click', () => triggerAction('backfill'));
     document.getElementById('btnCopySummary').addEventListener('click', () => exportSummary(false));
     document.getElementById('btnDownloadSummary').addEventListener('click', () => exportSummary(true));
+    const _acctSel = document.getElementById('accountSelect');
+    if (_acctSel) {
+      _acctSel.addEventListener('change', e => {
+        selectedAccountId = e.target.value || 'auto';
+        localStorage.setItem('um_account', selectedAccountId);
+        Object.keys(sessDetailCache).forEach(k => delete sessDetailCache[k]);
+        ratesToggleOverride.clear();
+        sessOverviewData = null;
+        refreshAll({ fastOverviewFirst: true });
+        if (activeTab === 'sessions') loadSessionsData(true);
+      });
+    }
+    const _btnClaimLegacy = document.getElementById('btnClaimLegacy');
+    if (_btnClaimLegacy) {
+      _btnClaimLegacy.addEventListener('click', async () => {
+        const t = T();
+        const acct = (latestData && latestData.account) || {};
+        const targetAid = (acct.selectedId && acct.selectedId !== 'legacy')
+          ? acct.selectedId
+          : (acct.activeId && acct.activeId !== 'legacy' ? acct.activeId : 'auto');
+        await triggerAction('claim_legacy', { accountId: targetAid });
+        selectedAccountId = targetAid || 'auto';
+        localStorage.setItem('um_account', selectedAccountId);
+        Object.keys(sessDetailCache).forEach(k => delete sessDetailCache[k]);
+        ratesToggleOverride.clear();
+        sessOverviewData = null;
+        await refreshAll();
+        if (activeTab === 'sessions') loadSessionsData(true);
+        const toast = document.getElementById('opsToast');
+        if (toast) toast.textContent = t.acctClaimLegacyDone;
+      });
+    }
+    const _btnUnclaimLegacy = document.getElementById('btnUnclaimLegacy');
+    if (_btnUnclaimLegacy) {
+      _btnUnclaimLegacy.addEventListener('click', async () => {
+        const t = T();
+        await triggerAction('unclaim_legacy', {});
+        Object.keys(sessDetailCache).forEach(k => delete sessDetailCache[k]);
+        ratesToggleOverride.clear();
+        sessOverviewData = null;
+        await refreshAll();
+        if (activeTab === 'sessions') loadSessionsData(true);
+        const toast = document.getElementById('opsToast');
+        if (toast) toast.textContent = t.acctUnclaimLegacyDone;
+      });
+    }
+    const _btnAcctLive = document.getElementById('btnAcctBackLive');
+    if (_btnAcctLive) {
+      _btnAcctLive.addEventListener('click', () => {
+        selectedAccountId = 'auto';
+        localStorage.setItem('um_account', 'auto');
+        Object.keys(sessDetailCache).forEach(k => delete sessDetailCache[k]);
+        ratesToggleOverride.clear();
+        sessOverviewData = null;
+        refreshAll({ fastOverviewFirst: true });
+        if (activeTab === 'sessions') loadSessionsData(true);
+      });
+    }
     document.getElementById('presetSelect').addEventListener('change', async e => {
       const t = T();
       const val = e.target.value || 'none';
-      await triggerAction('set_preset', { preset: val });
+      const targetAid = (latestData && latestData.account && latestData.account.selectedId) || selectedAccountId;
+      await triggerAction('set_preset', { preset: val, accountId: targetAid });
       const toast = document.getElementById('opsToast');
       if (toast && !toast.textContent.startsWith('Action failed') && !toast.textContent.startsWith('操作失败')) {
         toast.textContent = t.presetSaved(val);
@@ -3401,13 +4248,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(() => {
-        if (activeTab === 'monitor' && latestData) renderMonitor(latestData);
+        if (activeTab === 'monitor' && latestData && fullHydrated) renderMonitor(latestData);
       });
       ro.observe(document.getElementById('pane-monitor'));
     }
 
     applyStaticI18n();
-    refreshAll();
+    refreshAll({ fastOverviewFirst: true });
     setInterval(() => {
       if (!document.hidden) refreshAll();
     }, 30000);

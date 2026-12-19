@@ -17,7 +17,13 @@ SRC_DIR = os.path.dirname(os.path.realpath(__file__))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from common import detect_antigravity_app_version, fetch_quota_best, file_lock, parse_iso_epoch
+from common import (
+    detect_antigravity_app_version,
+    fetch_quota_best,
+    file_lock,
+    parse_iso_epoch,
+    record_account_seen,
+)
 from paths import ACTIVE_DIR, BRAIN_DIR, DATA_DIR, LEDGER_PATH
 
 # Turns longer than 15 minutes with >5 min avg step likely involved sleep / hibernate
@@ -298,6 +304,15 @@ def handle_pre_invocation(payload):
     snap = fetch_antigravity_quota()
     if not snap:
         snap = {"source": "offline", "billingMode": "unknown", "plan": "", "pools": {}}
+    elif snap.get("accountId"):
+        record_account_seen(
+            snap.get("accountId"),
+            account_label=snap.get("accountLabel") or "",
+            plan=snap.get("plan") or "",
+            plan_name=snap.get("planName") or "",
+            billing_mode=snap.get("billingMode") or "",
+            now_ts=now,
+        )
 
     workspaces = payload.get("workspacePaths") or []
     ws_path = str(workspaces[0] if workspaces else (payload.get("cwd") or "")).rstrip("/\\")
@@ -310,6 +325,8 @@ def handle_pre_invocation(payload):
         "workspace": ws_name or "-",
         "workspacePath": ws_path,
         "modelName": payload.get("modelName") or "auto",
+        "accountId": str(snap.get("accountId") or "").strip(),
+        "plan": str(snap.get("plan") or "").strip(),
         "transcriptPath": tp,
         "startStepIndex": start_step_idx,
         "startOffset": start_offset,
@@ -404,20 +421,39 @@ def handle_stop(payload):
     s_pools = s_quota.get("pools") or {}
     e_pools = end_snap.get("pools") or {}
 
-    base_keys = {"gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"}
-    all_keys = sorted(base_keys | set(s_pools.keys()) | set(e_pools.keys()))
+    s_acct = str(start_rec.get("accountId") or s_quota.get("accountId") or "").strip()
+    e_acct = str(end_snap.get("accountId") or "").strip()
+    eff_acct = e_acct or s_acct
+    eff_plan = str(end_snap.get("plan") or s_quota.get("plan") or start_rec.get("plan") or "").strip()
+    eff_plan_name = str(end_snap.get("planName") or s_quota.get("planName") or "").strip()
+    eff_billing = str(end_snap.get("billingMode") or s_quota.get("billingMode") or "").strip()
+    if eff_acct:
+        record_account_seen(
+            eff_acct,
+            account_label=end_snap.get("accountLabel") or s_quota.get("accountLabel") or "",
+            plan=eff_plan,
+            plan_name=eff_plan_name,
+            billing_mode=eff_billing,
+            now_ts=end_ts,
+        )
 
+    account_switched = bool(s_acct and e_acct and s_acct != e_acct)
     deltas = {}
     any_reset = False
-    for key in all_keys:
-        d = compute_pool_delta(s_pools.get(key), e_pools.get(key))
-        deltas[key] = d
-        if d.get("reset"):
-            any_reset = True
+    if not account_switched:
+        base_keys = {"gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"}
+        all_keys = sorted(base_keys | set(s_pools.keys()) | set(e_pools.keys()))
+        for key in all_keys:
+            d = compute_pool_delta(s_pools.get(key), e_pools.get(key))
+            deltas[key] = d
+            if d.get("reset"):
+                any_reset = True
 
     avg_step_sec = duration_sec / max(1, invocations)
     status = "ok"
-    if duration_sec > LONG_GAP_SECONDS and avg_step_sec > 300:
+    if account_switched:
+        status = "account_switch"
+    elif duration_sec > LONG_GAP_SECONDS and avg_step_sec > 300:
         status = "long_gap"
     elif any_reset:
         status = "window_reset"
@@ -431,7 +467,7 @@ def handle_stop(payload):
     g5_pool = deltas.get("gemini_5h") or {}
     gw_pool = deltas.get("gemini_weekly") or {}
     pre_res_suspected = False
-    if g5_pool.get("start") is not None and gw_pool.get("start") is not None:
+    if (not account_switched) and g5_pool.get("start") is not None and gw_pool.get("start") is not None:
         g5_d = float(g5_pool.get("delta") or 0.0)
         gw_d = float(gw_pool.get("delta") or 0.0)
         if (not gw_pool.get("reset")) and (not g5_pool.get("reset")) and (gw_d - g5_d * 0.25) >= 0.45:
@@ -448,8 +484,8 @@ def handle_stop(payload):
         "workspace": start_rec.get("workspace") or "-",
         "workspacePath": ws_path,
         "model": model_name,
-        "plan": end_snap.get("plan") or s_quota.get("plan") or "",
-        "billingMode": end_snap.get("billingMode") or s_quota.get("billingMode") or "",
+        "plan": eff_plan,
+        "billingMode": eff_billing,
         "invocations": invocations,
         "terminationReason": term_reason,
         "status": status,
@@ -457,6 +493,13 @@ def handle_stop(payload):
         "tokenSteps": token_steps,
         "pools": deltas,
     }
+    if eff_acct:
+        entry["accountId"] = eff_acct
+    if eff_plan_name:
+        entry["planName"] = eff_plan_name
+    if account_switched:
+        entry["startAccountId"] = s_acct
+        entry["accountSwitched"] = True
     app_ver = (detect_antigravity_app_version() or {}).get("version") or ""
     if app_ver:
         entry["appVersion"] = app_ver

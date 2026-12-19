@@ -10,7 +10,9 @@ Designed specifically for users who share an Antigravity subscription across mul
 
 ## Key Capabilities
 
-- **Closed-Loop Shared-Pool Reconciliation**: Combines local Hook token telemetry (`PreInvocation` / `Stop` + `transcript.jsonl`, plus automatic background recovery of untracked subagent/interrupted transcripts) with 1-minute Language Server quota polling (`RetrieveUserQuotaSummary`) and post-usage local-token correction (`Rule A/B`) to separate **Mine** from **External (while awake)**, **Concurrent**, and **During sleep**.
+- **Closed-Loop Shared-Pool Reconciliation**: Combines local Hook token telemetry (`PreInvocation` / `Stop` + `transcript.jsonl`, plus automatic background recovery of untracked subagent/interrupted transcripts) with 1-minute Language Server quota polling (`RetrieveUserQuotaSummary`) and post-usage local-token correction (`Rule A/B`) to separate **Mine** from **External (while awake)**, **Concurrent**, and **While offline**.
+- **Multi-Account Isolation & Seamless Upgrade**: Automatically identifies accounts via `GetUserStatus` (`acct_<sha256[:12]>`, masked labels only—zero raw emails or tokens saved) in `accounts.json`, isolating timelines, calibration, presets, and sessions per account. Supports switching between live and historical accounts in both the sidebar and CLI (`--accounts`, `--account`, `--claim-legacy`, `--unclaim-legacy`), with safe automatic claiming of pre-`v0.4.0` untagged history.
+- **Fast Two-Phase Overview & Incremental Caching**: Sidecar warms the Overview cache after each 60s background tick and serves `POST /api/overview` first so the Overview tab renders immediately while full live hydration runs in the background; `monitor.jsonl` and `ledger.jsonl` use safe incremental append-only reads.
 - **Multi-Pass Watermark Denoiser**: Eliminates transient server pre-reservation pulses/rollbacks via **Pass 1.5** invariant pairing (`inv = gw - ratio * g5`), **Pass 3** active-aware anchor alignment, stale `resetsAt` replica retirement, and isolated 1–2 tick dip repair without locking artificial high-water marks.
 - **Quiet-Window Golden Calibration**: Automatically infers each model's weekly burn rate (`% per 1M Equivalent Input` with `In:Cache:Out = 1:0.05:5`), excludes `search_web` / error steps from Pass 1, solves residual rates from clean mixed-model turns in Pass 2, and tracks per-step `model` usage (including subagents).
 - **Multi-Subscription & Multi-Tier Support**:
@@ -57,20 +59,20 @@ Or double-click `install.bat`.
 ## Dashboard Overview
 
 1. **Overview**:
+   - **Account Switcher**: Switch seamlessly between the live signed-in account and historical account archives (with last-updated timestamps and one-click legacy history claiming when needed).
    - **Remaining Quota** hero cards (`XXX.XXX%` 3-decimal precision, adaptive healthy/tight/low/exhausted colors, `-X.XXX%` used).
-   - **Weekly Attribution**: Visual breakdown between `Mine`, `External (while awake)`, and `During sleep`.
-   - **Recent External Usage** (`24h` / `7d`): Groups idle, sleep, and concurrent external bursts.
+   - **Weekly Attribution**: Visual breakdown between `Mine`, `External (while awake)`, and `While offline`.
+   - **Recent External Usage** (`24h` / `7d`): Groups idle, offline, and concurrent external bursts.
    - **My Ledger Summary**: Today vs Current Week comparison.
 2. **Trends & Split**:
-   - Interactive SVG **Remaining Quota Trend** with idle shading, sleep bridges, cycle resets, and optional raw-noise overlay.
-   - Hourly (`Today`/`24h`) or daily (`7d`) stacked attribution chart.
-   - Filtered **Deduction Log** (denoised rollbacks excluded).
+   - Unified `24h | 7d | Custom` date-range controls with interactive SVG **Remaining Quota Trend** (Gemini in blue, Claude/GPT in orange, idle/offline shading, cycle resets, optional raw-noise overlay).
+   - Hourly (`24h`) or daily (`7d` / `Custom`) stacked attribution chart and filtered **Deduction Log**.
 3. **My Usage**:
-   - Calibrated per-model burn rates (`%/1M EqIn`), cache hit rates, and recent 25 conversation groups (collapsing subagent bursts cleanly).
+   - Unified `24h | 7d | Custom` window slicing with calibrated per-model burn rates (`%/1M EqIn`), cache hit rates, and recent 25 conversation groups (collapsing subagent bursts cleanly).
 4. **Sessions**:
-   - Read-only session & subagent tree telemetry by project and time window (`Today` / `24h` / `Week` / `7d` / `All`), showing per-model breakdown, context health, tool attribution, and top costliest steps (CLI: `agy-usage --sessions`, `agy-usage --session ID`).
+   - Read-only session & subagent tree telemetry scoped per account and unified `24h | 7d | Custom` ranges, showing per-model breakdown, context health, tool attribution, and top costliest steps (CLI: `agy-usage --sessions`, `agy-usage --session ID`).
 5. **Settings & Diagnostics**:
-   - Toggle conversation Hook `ON/OFF`, backfill missing historical tokens/per-step models (or repair legacy Windows GBK workspace names via `agy-usage --repair-mojibake`), choose an optional cold-start rate preset (`Off` / `Ultra 5x` / `Ultra 20x`), copy or download an in-memory `.txt` summary (zero automatic disk report exports), switch `Auto / 简体中文 / English`, and inspect runtime diagnostics.
+   - Toggle conversation Hook `ON/OFF`, backfill missing historical tokens/per-step models (or repair legacy Windows GBK workspace names via `agy-usage --repair-mojibake`), configure per-account cold-start rate presets (`Off` / `Ultra 5x` / `Ultra 20x`), inspect the family-grouped **Recognized Model Rates** (`In / Cache / Out`) table, copy or download an in-memory `.txt` summary (zero automatic disk report exports), switch `Auto / 简体中文 / English`, and inspect runtime diagnostics.
 
 ---
 

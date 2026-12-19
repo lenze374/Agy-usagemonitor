@@ -11,6 +11,7 @@ import io
 import os
 import sys
 import threading
+import time
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 
@@ -23,13 +24,20 @@ import agy_monitor
 import agy_usage
 from common import (
     CANONICAL_POOL_ORDER,
+    LEGACY_ACCOUNT_ID,
     detect_antigravity_app_version,
     fetch_quota_best,
+    get_legacy_account_alias,
     is_current_app_version_row,
+    load_accounts_registry,
+    maybe_auto_claim_legacy_account,
     parse_iso_epoch,
     parse_local_naive,
+    record_account_seen,
+    row_account_id,
+    set_legacy_account_alias,
 )
-from paths import ACTIVE_DIR, DATA_DIR, HOOKS_JSON_PATH, LEDGER_PATH, MONITOR_LOG
+from paths import ACCOUNTS_PATH, ACTIVE_DIR, DATA_DIR, HOOKS_JSON_PATH, LEDGER_PATH, MONITOR_LOG
 
 DEFAULT_POOL_LABELS = {
     "gemini_5h": "Gemini 5h",
@@ -41,9 +49,25 @@ DEFAULT_POOL_LABELS = {
 }
 
 _DATA_CACHE_LOCK = threading.Lock()
+_MAX_CORR_CACHE_ENTRIES = 16
+_MAX_OVERVIEW_CACHE_ENTRIES = 16
 _MON_ROWS_CACHE = {"key": None, "rows": None}
 _CLEAN_TL_CACHE = {"key": None, "rows": None}
-_CORR_TL_CACHE = {"key": None, "result": None}
+_CORR_TL_CACHE = {}
+_OVERVIEW_SNAP_CACHE = {}
+_LAST_LIVE_SNAP = {"snap": None, "ts": 0.0}
+
+
+def get_last_live_snap(max_age_sec=None):
+    """Return the most recent live quota snapshot observed by `build_dashboard_payload`."""
+    with _DATA_CACHE_LOCK:
+        snap = _LAST_LIVE_SNAP["snap"]
+        ts = _LAST_LIVE_SNAP["ts"]
+    if not snap:
+        return None
+    if max_age_sec is not None and (time.time() - ts) > float(max_age_sec):
+        return None
+    return snap
 
 
 def _clear_caches():
@@ -56,8 +80,8 @@ def _clear_caches():
         _MON_ROWS_CACHE["rows"] = None
         _CLEAN_TL_CACHE["key"] = None
         _CLEAN_TL_CACHE["rows"] = None
-        _CORR_TL_CACHE["key"] = None
-        _CORR_TL_CACHE["result"] = None
+        _CORR_TL_CACHE.clear()
+        _OVERVIEW_SNAP_CACHE.clear()
 
 
 def _file_stat_key(path):
@@ -68,9 +92,9 @@ def _load_monitor_rows_cached(monitor_log):
     return agy_usage.load_monitor_rows_cached(monitor_log)
 
 
-def _clean_monitor_timeline_cached(monitor_log, mon_all, five_h_to_weekly=0.25):
+def _clean_monitor_timeline_cached(monitor_log, mon_all, five_h_to_weekly=0.25, account_id=None):
     return agy_usage.clean_monitor_timeline_cached(
-        monitor_log, mon_all=mon_all, five_h_to_weekly=five_h_to_weekly
+        monitor_log, mon_all=mon_all, five_h_to_weekly=five_h_to_weekly, account_id=account_id
     )
 
 
@@ -84,6 +108,7 @@ def _apply_token_corr_cached(
     rate_preset,
     rate_schedules=None,
     live_sig=None,
+    account_id="",
 ):
     if not raw_clean_all:
         return [], {"tokenCorrectedGw": 0.0, "pendingPreReservationGw": 0.0}
@@ -96,15 +121,27 @@ def _apply_token_corr_cached(
         )
         for k, v in sorted((rate_schedules or {}).items())
     )
+    aid_key = str(account_id or "").strip()
+    legacy_alias = get_legacy_account_alias()
     cache_key = (
-        (mon_key, ledger_key, round(float(five_h_to_weekly), 6), str(rate_preset or "none"), sched_sig, live_sig)
+        (
+            mon_key,
+            ledger_key,
+            aid_key,
+            legacy_alias,
+            round(float(five_h_to_weekly), 6),
+            str(rate_preset or "none"),
+            sched_sig,
+            live_sig,
+        )
         if (mon_key is not None and ledger_key is not None)
         else None
     )
     if cache_key is not None:
         with _DATA_CACHE_LOCK:
-            if _CORR_TL_CACHE["key"] == cache_key and _CORR_TL_CACHE["result"] is not None:
-                return _CORR_TL_CACHE["result"]
+            cached = _CORR_TL_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
     res = agy_usage.apply_local_token_correction(
         raw_clean_all,
         ledger_rows,
@@ -115,8 +152,12 @@ def _apply_token_corr_cached(
     )
     if cache_key is not None:
         with _DATA_CACHE_LOCK:
-            _CORR_TL_CACHE["key"] = cache_key
-            _CORR_TL_CACHE["result"] = res
+            if len(_CORR_TL_CACHE) >= _MAX_CORR_CACHE_ENTRIES and cache_key not in _CORR_TL_CACHE:
+                try:
+                    _CORR_TL_CACHE.pop(next(iter(_CORR_TL_CACHE)))
+                except StopIteration:
+                    pass
+            _CORR_TL_CACHE[cache_key] = res
     return res
 
 
@@ -363,13 +404,144 @@ def _downsample_clean_series(clean_rows, max_points=320):
     return pts
 
 
+def _build_recognized_model_rates(
+    ledger_rows,
+    weekly_rates,
+    model_samples,
+    rate_preset="none",
+    rate_schedules=None,
+):
+    """Build complete table of currently recognized/calibrated model rates (independent of ledger window)."""
+    seen = set()
+    for m in (weekly_rates or {}).keys():
+        if m:
+            seen.add(str(m))
+    for m in (model_samples or {}).keys():
+        if m:
+            seen.add(str(m))
+    for r in ledger_rows or []:
+        if r.get("status") == "long_gap":
+            continue
+        hm = str(r.get("model") or "").strip()
+        if hm:
+            seen.add(hm)
+        by_m = agy_usage.split_turn_steps_by_model(r)
+        for mk in (by_m or {}).keys():
+            if mk:
+                seen.add(str(mk))
+
+    out = []
+    for m in sorted(seen):
+        w_rate, is_est_fb, src_m = agy_usage.resolve_model_rate(
+            m, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
+        n_clean = len((model_samples or {}).get(m, []))
+        shifted_info = (rate_schedules or {}).get(src_m) if (not str(src_m).startswith("preset:")) else None
+        if w_rate is None:
+            rate_kind = "pending"
+        elif str(src_m).startswith("preset:"):
+            rate_kind = "preset"
+        elif is_est_fb:
+            rate_kind = "sibling"
+        else:
+            rate_kind = "calibrated"
+        out.append(
+            {
+                "model": m,
+                "pool": "claude_gpt" if agy_usage.is_third_party_model(m) else "gemini",
+                "rateWeekly": round(float(w_rate), 4) if w_rate is not None else None,
+                "rateIn": round(float(w_rate) * agy_usage.W_INPUT, 4) if w_rate is not None else None,
+                "rateCache": round(float(w_rate) * agy_usage.W_CACHE, 5) if w_rate is not None else None,
+                "rateOut": round(float(w_rate) * agy_usage.W_OUTPUT, 4) if w_rate is not None else None,
+                "rateKind": rate_kind,
+                "rateSource": src_m or "",
+                "samples": n_clean,
+                "rateShifted": bool(shifted_info),
+                "prevRateWeekly": round(float(shifted_info["prevRate"]), 4) if shifted_info else None,
+                "rateShiftIso": shifted_info.get("shiftIso") if shifted_info else None,
+            }
+        )
+    kind_rank = {"calibrated": 0, "sibling": 1, "preset": 2, "pending": 3}
+    out.sort(
+        key=lambda x: (
+            kind_rank.get(x["rateKind"], 9),
+            0 if x["pool"] == "gemini" else 1,
+            -(x["rateWeekly"] if x["rateWeekly"] is not None else -1.0),
+            x["model"],
+        )
+    )
+    return out
+
+
+def _resolve_range(window, now, earliest_ts=None, since_ts=None, until_ts=None, default_window="24h"):
+    """Resolve unified window ('24h'/'7d'/'custom' + legacy 'today'/'week'/'30d'/'all')."""
+    w = str(window or default_window).strip().lower()
+    if w not in ("today", "24h", "7d", "30d", "week", "all", "custom"):
+        w = default_window
+
+    now_ts = now.timestamp()
+    shifted = False
+    if w == "all":
+        end_dt = now
+        if earliest_ts is not None and earliest_ts > 0 and earliest_ts < now_ts:
+            start_dt = datetime.fromtimestamp(float(earliest_ts))
+        else:
+            start_dt = now - timedelta(days=7)
+        return w, start_dt, end_dt, start_dt.timestamp(), now_ts, False
+
+    if until_ts is not None:
+        try:
+            u_val = float(until_ts)
+            if u_val > 0 and u_val < now_ts - 60.0:
+                end_dt = datetime.fromtimestamp(u_val)
+                shifted = True
+            else:
+                end_dt = now
+        except (TypeError, ValueError):
+            end_dt = now
+    else:
+        end_dt = now
+
+    if w == "custom":
+        start_dt = None
+        if since_ts is not None:
+            try:
+                s_val = float(since_ts)
+                if s_val > 0:
+                    start_dt = datetime.fromtimestamp(s_val)
+            except (TypeError, ValueError):
+                start_dt = None
+        if start_dt is None:
+            if earliest_ts is not None and earliest_ts > 0 and earliest_ts < end_dt.timestamp():
+                start_dt = datetime.fromtimestamp(float(earliest_ts))
+            else:
+                start_dt = end_dt - timedelta(days=7)
+        if start_dt > end_dt:
+            start_dt = end_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        return w, start_dt, end_dt, start_dt.timestamp(), end_dt.timestamp(), shifted
+
+    if w == "today":
+        start_dt = end_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif w == "7d" or w == "week":
+        start_dt = end_dt - timedelta(days=7)
+    elif w == "30d":
+        start_dt = end_dt - timedelta(days=30)
+    else:
+        w = "24h"
+        start_dt = end_dt - timedelta(hours=24)
+
+    return w, start_dt, end_dt, start_dt.timestamp(), end_dt.timestamp(), shifted
+
+
 def _build_attribution_buckets(
     window, now_dt, win_start_dt, ledger_rows, clean_rows, weekly_rates, rate_preset="none", rate_schedules=None
 ):
-    """Build hourly (`today`/`24h`) or daily (`7d`) stacked attribution buckets."""
+    """Build hourly (`today`/`24h`/short custom) or daily (`7d`/`30d`/`all`/multi-day custom) stacked attribution buckets."""
     buckets = []
     bmap = {}
-    if window == "7d":
+    span_sec = max(0.0, (now_dt - win_start_dt).total_seconds())
+    use_daily = window in ("7d", "30d", "all", "week") or (window == "custom" and span_sec > 36.0 * 3600.0)
+    if use_daily:
         start_day = win_start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
         cur = start_day
         end_day = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -413,7 +585,7 @@ def _build_attribution_buckets(
         if r.get("status") == "long_gap":
             continue
         end_dt = parse_local_naive(r.get("endIso") or r.get("startIso"))
-        if not end_dt or end_dt < win_start_dt:
+        if not end_dt or end_dt < win_start_dt or end_dt > now_dt:
             continue
         b = bmap.get(key_fn(end_dt))
         if not b:
@@ -772,7 +944,7 @@ def _build_external_bursts(
 
 def _fmt_human_change_tag(r, c_item, kind):
     if kind == "offline" and c_item:
-        return f"休眠期间({agy_monitor._fmt_gap_duration(c_item['gap_sec'])})"
+        return f"离线时({agy_monitor._fmt_gap_duration(c_item['gap_sec'])})"
     if kind == "reset":
         return "额度重置"
     idle_s = r.get("idleSec")
@@ -802,6 +974,115 @@ def _order_pool_keys(keys):
     return ordered
 
 
+def _build_historical_snap(mon_rows, ledger_rows, acct_info):
+    """Synthesize last-recorded quota snapshot for a historical (non-active) account."""
+    acct_info = acct_info or {}
+    last_mon = None
+    for r in reversed(mon_rows or []):
+        if isinstance(r, dict) and r.get("ok") and agy_monitor.is_valid_ok_record(r):
+            last_mon = r
+            break
+    if last_mon is not None:
+        if last_mon.get("billingMode") == "paygo":
+            return {
+                "source": "historical_account",
+                "billingMode": "paygo",
+                "plan": str(last_mon.get("plan") or acct_info.get("plan") or ""),
+                "planName": str(acct_info.get("planName") or ""),
+                "accountId": str(acct_info.get("accountId") or row_account_id(last_mon)),
+                "accountLabel": str(acct_info.get("label") or ""),
+                "pools": {},
+                "poolOrder": [],
+            }
+        resets = last_mon.get("resets") or {}
+        pools = {}
+        mapping = (
+            ("gemini_5h", "g5", "gemini-5h", "gemini", "5h"),
+            ("gemini_weekly", "gw", "gemini-weekly", "gemini", "weekly"),
+            ("claude_gpt_5h", "c5", "3p-5h", "claude_gpt", "5h"),
+            ("claude_gpt_weekly", "cw", "3p-weekly", "claude_gpt", "weekly"),
+        )
+        for pkey, mkey, bid, fam, cad in mapping:
+            val = round(max(0.0, min(100.0, float(last_mon.get(mkey) or 0.0))), 6)
+            pools[pkey] = {
+                "bucketId": bid,
+                "family": fam,
+                "cadence": cad,
+                "usedPercent": val,
+                "remainingPercent": round(max(0.0, 100.0 - val), 6),
+                "resetsAt": str(resets.get(mkey) or ""),
+                "description": "",
+                "disabled": False,
+            }
+        for ek, ev in (last_mon.get("extraPools") or {}).items():
+            if isinstance(ev, dict) and ev.get("used") is not None:
+                val = round(max(0.0, min(100.0, float(ev.get("used") or 0.0))), 6)
+                pools[ek] = {
+                    "bucketId": ek,
+                    "family": "other",
+                    "cadence": "other",
+                    "usedPercent": val,
+                    "remainingPercent": round(max(0.0, 100.0 - val), 6),
+                    "resetsAt": str(ev.get("resetsAt") or ""),
+                    "description": "",
+                    "disabled": False,
+                }
+        return {
+            "source": "historical_account",
+            "billingMode": "subscription",
+            "plan": str(last_mon.get("plan") or acct_info.get("plan") or ""),
+            "planName": str(acct_info.get("planName") or ""),
+            "accountId": str(acct_info.get("accountId") or row_account_id(last_mon)),
+            "accountLabel": str(acct_info.get("label") or ""),
+            "updatedAt": str(last_mon.get("iso") or ""),
+            "pools": pools,
+            "poolOrder": _order_pool_keys(pools.keys()),
+        }
+
+    for r in reversed(ledger_rows or []):
+        rp = r.get("pools") or {}
+        if not rp:
+            continue
+        pools = {}
+        for pkey in ("gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"):
+            pv = rp.get(pkey)
+            if isinstance(pv, dict) and pv.get("end") is not None:
+                val = round(max(0.0, min(100.0, float(pv["end"]))), 6)
+                pools[pkey] = {
+                    "bucketId": pkey,
+                    "family": "claude_gpt" if "claude" in pkey else "gemini",
+                    "cadence": "5h" if "5h" in pkey else "weekly",
+                    "usedPercent": val,
+                    "remainingPercent": round(max(0.0, 100.0 - val), 6),
+                    "resetsAt": str(pv.get("resetsAt") or ""),
+                    "description": "",
+                    "disabled": False,
+                }
+        if pools:
+            return {
+                "source": "historical_account",
+                "billingMode": str(r.get("billingMode") or acct_info.get("billingMode") or "subscription"),
+                "plan": str(r.get("plan") or acct_info.get("plan") or ""),
+                "planName": str(r.get("planName") or acct_info.get("planName") or ""),
+                "accountId": str(acct_info.get("accountId") or row_account_id(r)),
+                "accountLabel": str(acct_info.get("label") or ""),
+                "updatedAt": str(r.get("endIso") or ""),
+                "pools": pools,
+                "poolOrder": _order_pool_keys(pools.keys()),
+            }
+
+    return {
+        "source": "historical_account",
+        "billingMode": str(acct_info.get("billingMode") or "offline"),
+        "plan": str(acct_info.get("plan") or ""),
+        "planName": str(acct_info.get("planName") or ""),
+        "accountId": str(acct_info.get("accountId") or ""),
+        "accountLabel": str(acct_info.get("label") or ""),
+        "pools": {},
+        "poolOrder": [],
+    }
+
+
 def _sanitize_live_snap_against_clean(live_snap, clean_rows):
     """Replace stale pre-reset replica readings in live_snap with monotonic cleaned values."""
     if not isinstance(live_snap, dict) or not live_snap.get("pools") or not clean_rows:
@@ -813,6 +1094,10 @@ def _sanitize_live_snap_against_clean(live_snap, clean_rows):
         ("claude_gpt_weekly", "cw"),
     )
     latest_c = clean_rows[-1]
+    live_aid = str(live_snap.get("accountId") or "").strip()
+    clean_aid = str(latest_c.get("accountId") or "").strip()
+    if live_aid and clean_aid and live_aid != clean_aid:
+        return live_snap
     clean_resets = latest_c.get("resets") or {}
     raw_pools = live_snap.get("pools") or {}
     new_pools = dict(raw_pools)
@@ -853,132 +1138,11 @@ def _sanitize_live_snap_against_clean(live_snap, clean_rows):
     return out
 
 
-def build_dashboard_payload(window="24h", recent_n=25, live=True):
-    """Build complete JSON payload for the Extensions sidebar dashboard."""
-    now = datetime.now()
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    if window == "today":
-        win_start_dt = today_start
-    elif window == "7d":
-        win_start_dt = now - timedelta(days=7)
-    else:
-        window = "24h"
-        win_start_dt = now - timedelta(hours=24)
-
-    rate_preset = agy_usage.get_rate_preset()
-    app_ver_info = detect_antigravity_app_version()
-
-    live_snap = None
-    live_ms = 0
-    if live:
-        live_snap, live_ms = fetch_quota_best(timeout_sec=5.0)
-
-    cal_snap = agy_usage.get_calibration_snapshot_cached(MONITOR_LOG, LEDGER_PATH)
-    mon_stat_key = cal_snap["monStatKey"]
-    ledger_stat_key = cal_snap["ledgerStatKey"]
-    mon_all = cal_snap["monAll"]
-    base_clean = cal_snap["baseClean"]
-    ledger_rows = cal_snap["ledgerRows"]
-    overlapping = cal_snap["overlapping"]
-    gem_ratio = cal_snap["gemRatio"]
-    gem_n = cal_snap["gemN"]
-    gem_cal = cal_snap["gemCal"]
-    cg_ratio = cal_snap["cgRatio"]
-    cg_n = cal_snap["cgN"]
-    cg_cal = cal_snap["cgCal"]
-    weekly_rates = cal_snap["weeklyRates"]
-    model_samples = cal_snap["modelSamples"]
-    rate_schedules = cal_snap["rateSchedules"]
-    five_h_to_w = 1.0 / gem_ratio
-
-    days7_start = now - timedelta(days=7)
-    quota_wk_start = agy_usage.detect_quota_week_start(
-        ledger_rows, days7_start, monitor_rows=mon_all, pool_key="gemini_weekly", clean_rows=base_clean
-    )
-    cg_wk_start = agy_usage.detect_quota_week_start(
-        ledger_rows, days7_start, monitor_rows=mon_all, pool_key="claude_gpt_weekly", clean_rows=base_clean
-    )
-
-    if ledger_rows:
-        today_sum = agy_usage.summarize_period(
-            ledger_rows,
-            today_start,
-            weekly_rates,
-            five_h_to_weekly=five_h_to_w,
-            rate_preset=rate_preset,
-            rate_schedules=rate_schedules,
-        )
-        week_sum = agy_usage.summarize_period(
-            ledger_rows,
-            quota_wk_start,
-            weekly_rates,
-            five_h_to_weekly=five_h_to_w,
-            rate_preset=rate_preset,
-            rate_schedules=rate_schedules,
-        )
-        model_rows = _build_model_rows(
-            ledger_rows,
-            weekly_rates,
-            model_samples,
-            rate_preset=rate_preset,
-            app_ver_info=app_ver_info,
-            rate_schedules=rate_schedules,
-        )
-        recent_rows = _build_recent_rows(
-            ledger_rows,
-            overlapping,
-            weekly_rates,
-            recent_n=recent_n,
-            five_h_to_weekly=five_h_to_w,
-            rate_preset=rate_preset,
-            rate_schedules=rate_schedules,
-        )
-        missing_tok = sum(1 for r in ledger_rows if not (r.get("tokens") or {}).get("billedSteps"))
-    else:
-        today_sum = {
-            "turns": 0, "steps": 0, "cg_turns": 0, "cg_steps": 0,
-            "in_tok": 0, "cr_tok": 0, "out_tok": 0,
-            "local_est_gw": 0.0, "local_est_cw": 0.0, "has_fallback_est": False,
-            "active_gw": 0.0, "span_gw": 0.0, "active_cw": 0.0, "span_cw": 0.0,
-            "long_gap_count": 0, "false_reset_count": 0,
-        }
-        week_sum = dict(today_sum)
-        model_rows = []
-        recent_rows = []
-        missing_tok = 0
-
-    live_cutoff_ts = max(
-        now.timestamp() - 7.0 * 86400.0,
-        min(today_start, win_start_dt, quota_wk_start, cg_wk_start).timestamp(),
-    )
-    live_rows = agy_usage.collect_live_unrecorded_turns(ledger_rows, live_cutoff_ts)
-    attr_rows = ledger_rows + live_rows
-    live_steps_tot = sum(int((r.get("tokens") or {}).get("billedSteps") or 0) for r in live_rows)
-    max_live_ts = max((float(r.get("ts") or 0.0) for r in live_rows), default=0.0)
-    live_sig = (len(live_rows), live_steps_tot, round(max_live_ts, 1))
-
-    raw_clean_all = (
-        base_clean
-        if abs(five_h_to_w - 0.25) < 1e-4
-        else _clean_monitor_timeline_cached(MONITOR_LOG, mon_all, five_h_to_weekly=five_h_to_w)
-    )
-    clean_all, _corr_meta = _apply_token_corr_cached(
-        mon_stat_key,
-        ledger_stat_key,
-        raw_clean_all,
-        attr_rows,
-        weekly_rates,
-        five_h_to_w,
-        rate_preset,
-        rate_schedules=rate_schedules,
-        live_sig=live_sig,
-    )
-    live_snap = _sanitize_live_snap_against_clean(live_snap, clean_all)
-
-    # Dynamic multi-subscription pool rendering
+def _format_live_pools_out(snap):
+    """Format raw live/historical pool dict into UI-ready `(pool_order, pools_out)`."""
     pools_out = {}
-    live_pools = (live_snap or {}).get("pools") or {}
-    raw_order = (live_snap or {}).get("poolOrder") or list(live_pools.keys())
+    live_pools = (snap or {}).get("pools") or {}
+    raw_order = (snap or {}).get("poolOrder") or list(live_pools.keys())
     pool_order = _order_pool_keys(raw_order)
     for key in pool_order:
         p = live_pools.get(key)
@@ -1001,39 +1165,601 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             "disabled": bool(p.get("disabled")),
         }
     pool_order = [k for k in pool_order if k in pools_out]
-    billing_mode = (live_snap or {}).get("billingMode") or ("subscription" if pools_out else "offline")
+    return pool_order, pools_out
 
-    cutoff_ts = win_start_dt.timestamp()
-    mon_win = [r for r in mon_all if agy_monitor._row_ts(r) >= cutoff_ts]
-    win_summary = agy_monitor.summarize_clean_rows(mon_win, clean_all, since_ts=cutoff_ts)
-    all_summary = agy_monitor.summarize_clean_rows(mon_all, clean_all)
+
+def _get_ui_version():
+    try:
+        return str(int(os.stat(os.path.join(SRC_DIR, "dashboard_ui.py")).st_mtime))
+    except OSError:
+        return ""
+
+
+def _store_overview_cache(selected_aid, viewing_live_account, legacy_alias, full_payload):
+    """Cache the lightweight overview slice from a full dashboard build."""
+    if not isinstance(full_payload, dict) or not full_payload.get("ok"):
+        return
+    mon = full_payload.get("monitor") or {}
+    overview_slice = {
+        "ok": True,
+        "partial": False,
+        "fromCache": True,
+        "uiVersion": full_payload.get("uiVersion") or "",
+        "generatedAt": full_payload.get("generatedAt") or "",
+        "hookEnabled": bool(full_payload.get("hookEnabled")),
+        "ratePreset": full_payload.get("ratePreset") or "none",
+        "account": full_payload.get("account") or {},
+        "live": full_payload.get("live") or {},
+        "periods": full_payload.get("periods") or {},
+        "reconciliation": full_payload.get("reconciliation") or {},
+        "liveOverlay": full_payload.get("liveOverlay") or {},
+        "monitor": {
+            "externalBursts24h": mon.get("externalBursts24h") or [],
+            "externalBursts7d": mon.get("externalBursts7d") or [],
+        },
+    }
+    entry = {
+        "payload": overview_slice,
+        "cachedAtTs": time.time(),
+        "selectedId": str(selected_aid or ""),
+        "activeId": str((full_payload.get("account") or {}).get("activeId") or ""),
+    }
+    aid_key = str(selected_aid or "").strip()
+    leg_key = str(legacy_alias or "").strip()
+    with _DATA_CACHE_LOCK:
+        if len(_OVERVIEW_SNAP_CACHE) >= _MAX_OVERVIEW_CACHE_ENTRIES:
+            try:
+                _OVERVIEW_SNAP_CACHE.pop(next(iter(_OVERVIEW_SNAP_CACHE)))
+            except StopIteration:
+                pass
+        _OVERVIEW_SNAP_CACHE[(aid_key, leg_key)] = entry
+        if viewing_live_account:
+            _OVERVIEW_SNAP_CACHE[("__auto__", leg_key)] = entry
+
+
+def _build_quick_accounts_from_registry(live_snap_hint=None, accounts_path=ACCOUNTS_PATH):
+    """Fast O(1) account list built strictly from `accounts.json` + optional live snapshot."""
+    reg = load_accounts_registry(path=accounts_path)
+    reg_accounts = reg.get("accounts") or {}
+    live_aid = str((live_snap_hint or {}).get("accountId") or "").strip()
+    items = []
+    seen = set()
+    for aid, info in reg_accounts.items():
+        if not isinstance(info, dict):
+            continue
+        aid_s = str(aid or "").strip()
+        if not aid_s:
+            continue
+        seen.add(aid_s)
+        is_live = bool(live_aid and aid_s == live_aid)
+        items.append(
+            {
+                "accountId": aid_s,
+                "label": str(info.get("label") or aid_s),
+                "plan": str(info.get("plan") or ""),
+                "planName": str(info.get("planName") or ""),
+                "billingMode": str(info.get("billingMode") or ""),
+                "isLive": is_live,
+                "isLegacy": (aid_s == LEGACY_ACCOUNT_ID),
+                "lastSeenTs": float(info.get("lastSeenTs") or 0.0),
+                "lastSeenIso": str(info.get("lastSeenIso") or ""),
+                "monitorTicks": 0,
+                "ledgerTurns": 0,
+            }
+        )
+    if live_aid and live_aid not in seen:
+        now_ts = time.time()
+        items.append(
+            {
+                "accountId": live_aid,
+                "label": str((live_snap_hint or {}).get("accountLabel") or live_aid),
+                "plan": str((live_snap_hint or {}).get("plan") or ""),
+                "planName": str((live_snap_hint or {}).get("planName") or ""),
+                "billingMode": str((live_snap_hint or {}).get("billingMode") or ""),
+                "isLive": True,
+                "isLegacy": False,
+                "lastSeenTs": now_ts,
+                "lastSeenIso": datetime.fromtimestamp(now_ts).astimezone().isoformat(timespec="seconds"),
+                "monitorTicks": 0,
+                "ledgerTurns": 0,
+            }
+        )
+    items.sort(
+        key=lambda x: (
+            0 if x["isLive"] else (2 if x["isLegacy"] else 1),
+            -float(x["lastSeenTs"] or 0.0),
+            x["accountId"],
+        )
+    )
+    return reg, items
+
+
+def build_overview_fast_payload(account_id=None, live_snap_hint=None, max_cache_age_sec=180.0):
+    """
+    Ultra-fast overview endpoint (<5ms on warm cache, <15ms on cold start).
+    - Warm hit: returns cached complete Overview (remaining pools, weekly attribution, bursts, ledger summary).
+    - Cold fallback: reads only `accounts.json` + O(1) tail seek of `monitor.jsonl` (zero full-file scan or RPC)
+      so the UI can immediately paint Remaining Quota cards while `/api/dashboard` hydrates in background.
+    """
+    req = str(account_id or "auto").strip() or "auto"
+    legacy_alias = get_legacy_account_alias(path=ACCOUNTS_PATH)
+    live_aid = str((live_snap_hint or {}).get("accountId") or "").strip()
+
+    lookup_keys = []
+    if req.lower() == "auto":
+        if live_aid:
+            lookup_keys.append((live_aid, legacy_alias))
+        lookup_keys.append(("__auto__", legacy_alias))
+    else:
+        resolved_req = legacy_alias if (req.lower() == LEGACY_ACCOUNT_ID and legacy_alias) else req
+        lookup_keys.append((resolved_req, legacy_alias))
+
+    now_ts = time.time()
+    cached_entry = None
+    with _DATA_CACHE_LOCK:
+        for k in lookup_keys:
+            ent = _OVERVIEW_SNAP_CACHE.get(k)
+            if ent is not None and (now_ts - float(ent.get("cachedAtTs") or 0.0)) <= float(max_cache_age_sec):
+                # Guard against stale auto-cache after an account switch
+                if req.lower() == "auto" and live_aid and ent.get("selectedId") and ent.get("selectedId") != live_aid:
+                    continue
+                cached_entry = ent
+                break
+
+    if cached_entry is not None:
+        out = dict(cached_entry["payload"])
+        out["fromCache"] = True
+        out["partial"] = False
+        # Overlay fresher live water levels if sidecar just ticked for this same account
+        acct_out = out.get("account") or {}
+        if (
+            live_snap_hint
+            and live_snap_hint.get("pools")
+            and acct_out.get("isViewingActive") is not False
+            and (not live_aid or live_aid == acct_out.get("selectedId"))
+        ):
+            pool_order, pools_out = _format_live_pools_out(live_snap_hint)
+            if pools_out:
+                live_copy = dict(out.get("live") or {})
+                live_copy["poolOrder"] = pool_order
+                live_copy["pools"] = pools_out
+                if live_snap_hint.get("updatedAt"):
+                    live_copy["updatedAt"] = live_snap_hint["updatedAt"]
+                out["live"] = live_copy
+        return out
+
+    # Cold fast path: O(1) accounts.json + O(1) monitor.jsonl tail seek (no heavy scans, no RPC)
+    now = datetime.now()
+    reg, accounts_list = _build_quick_accounts_from_registry(
+        live_snap_hint=live_snap_hint, accounts_path=ACCOUNTS_PATH
+    )
+    selected_aid = ""
+    if req.lower() != "auto":
+        req_low = req.lower()
+        for a in accounts_list:
+            if a["accountId"] == req or a["accountId"].lower() == req_low:
+                selected_aid = a["accountId"]
+                break
+        if not selected_aid and req_low == LEGACY_ACCOUNT_ID:
+            selected_aid = legacy_alias or LEGACY_ACCOUNT_ID
+        if not selected_aid:
+            for a in accounts_list:
+                if a["accountId"].lower().startswith(req_low):
+                    selected_aid = a["accountId"]
+                    break
+        if not selected_aid:
+            selected_aid = req
+    else:
+        if live_aid:
+            selected_aid = live_aid
+        elif reg.get("lastActiveAccountId"):
+            selected_aid = str(reg["lastActiveAccountId"])
+        elif accounts_list:
+            selected_aid = accounts_list[0]["accountId"]
+
+    selected_acct = next((a for a in accounts_list if a["accountId"] == selected_aid), {})
+    active_aid = live_aid or str(reg.get("lastActiveAccountId") or "") or selected_aid
+    viewing_live_account = (not active_aid) or (selected_aid == active_aid)
+
+    quick_snap = None
+    if viewing_live_account and live_snap_hint and (live_snap_hint.get("pools") or live_snap_hint.get("billingMode") == "paygo"):
+        quick_snap = live_snap_hint
+    else:
+        last_mon = agy_monitor.read_last_ok_record(
+            monitor_log=MONITOR_LOG, account_id=(selected_aid or None)
+        )
+        if last_mon is not None:
+            quick_snap = _build_historical_snap([last_mon], [], selected_acct)
+            if viewing_live_account:
+                quick_snap["source"] = "cached_monitor"
+                if not selected_aid and last_mon.get("accountId"):
+                    selected_aid = row_account_id(last_mon, legacy_alias=legacy_alias)
+
+    pool_order, pools_out = _format_live_pools_out(quick_snap)
+    selected_plan = str((quick_snap or {}).get("plan") or selected_acct.get("plan") or "")
+    selected_plan_name = str((quick_snap or {}).get("planName") or selected_acct.get("planName") or "")
+    selected_label = str(
+        selected_acct.get("label")
+        or (quick_snap or {}).get("accountLabel")
+        or ("Legacy" if selected_aid == LEGACY_ACCOUNT_ID else selected_aid)
+    )
+    billing_mode = (quick_snap or {}).get("billingMode") or ("subscription" if pools_out else "offline")
+    rate_preset = agy_usage.get_rate_preset(
+        account_id=selected_aid, plan=selected_plan, plan_name=selected_plan_name
+    )
+
+    return {
+        "ok": True,
+        "partial": True,
+        "fromCache": True,
+        "uiVersion": _get_ui_version(),
+        "generatedAt": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "hookEnabled": agy_usage.get_hook_enabled(HOOKS_JSON_PATH),
+        "ratePreset": rate_preset,
+        "account": {
+            "selectedId": selected_aid,
+            "requestedId": req,
+            "activeId": active_aid,
+            "isViewingActive": viewing_live_account,
+            "label": selected_label,
+            "plan": selected_plan,
+            "planName": selected_plan_name,
+            "billingMode": billing_mode,
+            "lastSeenIso": str(selected_acct.get("lastSeenIso") or (quick_snap or {}).get("updatedAt") or ""),
+            "legacyAccountId": legacy_alias,
+            "hasUnclaimedLegacy": any(bool(a.get("isLegacy")) for a in accounts_list),
+            "accounts": accounts_list,
+        },
+        "live": {
+            "source": (quick_snap or {}).get("source") or "offline",
+            "billingMode": billing_mode,
+            "plan": selected_plan,
+            "planName": selected_plan_name,
+            "updatedAt": (quick_snap or {}).get("updatedAt") or str(selected_acct.get("lastSeenIso") or ""),
+            "ms": 0,
+            "poolOrder": pool_order,
+            "pools": pools_out,
+        },
+    }
+
+
+def warm_overview_cache(live_snap=None, account_id=None):
+    """
+    Fail-open background cache warmer invoked by the Sidecar ticker after each 60s tick.
+    Keeps L1 timelines, calibration, token correction, and Overview snapshot hot in memory.
+    """
+    try:
+        build_dashboard_payload(
+            window="24h",
+            recent_n=25,
+            live=(live_snap is None),
+            live_snap_override=live_snap,
+            account_id=account_id,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def build_dashboard_payload(
+    window="24h",
+    recent_n=25,
+    live=True,
+    since_ts=None,
+    until_ts=None,
+    ledger_window="all",
+    ledger_since_ts=None,
+    ledger_until_ts=None,
+    account_id=None,
+    live_snap_override=None,
+):
+    """Build complete JSON payload for the Extensions sidebar dashboard."""
+    now = datetime.now()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    app_ver_info = detect_antigravity_app_version()
+
+    live_snap = None
+    live_ms = 0
+    if live_snap_override is not None:
+        live_snap = live_snap_override
+        live_ms = 0
+    elif live:
+        live_snap, live_ms = fetch_quota_best(timeout_sec=5.0)
+        if live_snap:
+            with _DATA_CACHE_LOCK:
+                _LAST_LIVE_SNAP["snap"] = live_snap
+                _LAST_LIVE_SNAP["ts"] = time.time()
+        if live_snap and live_snap.get("accountId"):
+            record_account_seen(
+                live_snap["accountId"],
+                account_label=live_snap.get("accountLabel") or "",
+                plan=live_snap.get("plan") or "",
+                plan_name=live_snap.get("planName") or "",
+                billing_mode=live_snap.get("billingMode") or "",
+            )
+
+    mon_all_raw = _load_monitor_rows_cached(MONITOR_LOG)
+    ledger_all_raw = agy_usage.load_raw_ledger_cached(LEDGER_PATH)
+    if live_snap and live_snap.get("accountId"):
+        claimed = maybe_auto_claim_legacy_account(
+            live_snap["accountId"],
+            live_snap.get("pools") or {},
+            plan=live_snap.get("plan") or "",
+            plan_name=live_snap.get("planName") or "",
+            mon_rows=mon_all_raw,
+            ledger_rows=ledger_all_raw,
+            accounts_path=ACCOUNTS_PATH,
+        )
+        if claimed:
+            _clear_caches()
+            mon_all_raw = _load_monitor_rows_cached(MONITOR_LOG)
+            ledger_all_raw = agy_usage.load_raw_ledger_cached(LEDGER_PATH)
+    accounts_list = agy_usage.discover_accounts(
+        mon_rows=mon_all_raw, ledger_rows=ledger_all_raw, live_snap=live_snap
+    )
+    req_acct_str = str(account_id or "auto").strip() or "auto"
+    selected_aid = agy_usage.resolve_active_account_id(
+        requested_account_id=account_id,
+        mon_rows=mon_all_raw,
+        ledger_rows=ledger_all_raw,
+        live_snap=live_snap,
+        accounts=accounts_list,
+    )
+    selected_acct = next((a for a in accounts_list if a["accountId"] == selected_aid), {})
+    selected_plan = str(selected_acct.get("plan") or "")
+    selected_plan_name = str(selected_acct.get("planName") or "")
+    selected_label = str(
+        selected_acct.get("label")
+        or ("Legacy" if selected_aid == LEGACY_ACCOUNT_ID else selected_aid)
+    )
+    live_aid = str((live_snap or {}).get("accountId") or "").strip()
+    active_aid = live_aid or selected_aid
+    viewing_live_account = (not live_aid) or (selected_aid == live_aid)
+
+    rate_preset = agy_usage.get_rate_preset(
+        account_id=selected_aid, plan=selected_plan, plan_name=selected_plan_name
+    )
+
+    cal_snap = agy_usage.get_calibration_snapshot_cached(
+        MONITOR_LOG, LEDGER_PATH, account_id=(selected_aid or None)
+    )
+    mon_stat_key = cal_snap["monStatKey"]
+    ledger_stat_key = cal_snap["ledgerStatKey"]
+    mon_all = cal_snap["monAll"]
+    base_clean = cal_snap["baseClean"]
+    ledger_rows = cal_snap["ledgerRows"]
+    all_ledger_rows = cal_snap.get("allLedgerRows") if cal_snap.get("allLedgerRows") is not None else ledger_all_raw
+    overlapping = cal_snap["overlapping"]
+    gem_ratio = cal_snap["gemRatio"]
+    gem_n = cal_snap["gemN"]
+    gem_cal = cal_snap["gemCal"]
+    cg_ratio = cal_snap["cgRatio"]
+    cg_n = cal_snap["cgN"]
+    cg_cal = cal_snap["cgCal"]
+    weekly_rates = cal_snap["weeklyRates"]
+    model_samples = cal_snap["modelSamples"]
+    rate_schedules = cal_snap["rateSchedules"]
+    five_h_to_w = 1.0 / gem_ratio
+
+    effective_live_snap = (
+        live_snap
+        if viewing_live_account
+        else _build_historical_snap(mon_all, ledger_rows, selected_acct)
+    )
+
+    earliest_mon_ts = None
+    for r in mon_all:
+        if r.get("ok"):
+            rts = agy_monitor._row_ts(r)
+            if rts > 0:
+                earliest_mon_ts = rts
+                break
+    earliest_ledger_ts = None
+    for r in ledger_rows:
+        rts = agy_usage._turn_epoch(r)
+        if rts and rts > 0:
+            if earliest_ledger_ts is None or rts < earliest_ledger_ts:
+                earliest_ledger_ts = rts
+
+    window, win_start_dt, win_end_dt, cutoff_ts, win_end_ts, mon_shifted = _resolve_range(
+        window,
+        now,
+        earliest_ts=earliest_mon_ts or earliest_ledger_ts,
+        since_ts=since_ts,
+        until_ts=until_ts,
+        default_window="24h",
+    )
+    ledger_window, l_start_dt, l_end_dt, l_start_ts, l_end_ts, led_shifted = _resolve_range(
+        ledger_window,
+        now,
+        earliest_ts=earliest_ledger_ts or earliest_mon_ts,
+        since_ts=ledger_since_ts,
+        until_ts=ledger_until_ts,
+        default_window="all",
+    )
+
+    days7_start = now - timedelta(days=7)
+    quota_wk_start = agy_usage.detect_quota_week_start(
+        ledger_rows,
+        days7_start,
+        monitor_rows=mon_all,
+        pool_key="gemini_weekly",
+        clean_rows=base_clean,
+        live_snap=effective_live_snap,
+    )
+    cg_wk_start = agy_usage.detect_quota_week_start(
+        ledger_rows,
+        days7_start,
+        monitor_rows=mon_all,
+        pool_key="claude_gpt_weekly",
+        clean_rows=base_clean,
+        live_snap=effective_live_snap,
+    )
+
+    if ledger_rows:
+        today_sum = agy_usage.summarize_period(
+            ledger_rows,
+            today_start,
+            weekly_rates,
+            five_h_to_weekly=five_h_to_w,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
+        )
+        week_sum = agy_usage.summarize_period(
+            ledger_rows,
+            quota_wk_start,
+            weekly_rates,
+            five_h_to_weekly=five_h_to_w,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
+        )
+        if ledger_window == "all":
+            ledger_rows_win = ledger_rows
+        else:
+            ledger_rows_win = [
+                r for r in ledger_rows
+                if (agy_usage._turn_epoch(r) or 0.0) >= l_start_ts
+                and ((not led_shifted) or (agy_usage._turn_epoch(r) or 0.0) <= l_end_ts)
+            ]
+        model_rows = _build_model_rows(
+            ledger_rows_win,
+            weekly_rates,
+            model_samples,
+            rate_preset=rate_preset,
+            app_ver_info=app_ver_info,
+            rate_schedules=rate_schedules,
+        )
+        recent_rows = _build_recent_rows(
+            ledger_rows_win,
+            overlapping,
+            weekly_rates,
+            recent_n=recent_n,
+            five_h_to_weekly=five_h_to_w,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
+        )
+        missing_tok = sum(1 for r in ledger_rows if not (r.get("tokens") or {}).get("billedSteps"))
+    else:
+        today_sum = {
+            "turns": 0, "steps": 0, "cg_turns": 0, "cg_steps": 0,
+            "in_tok": 0, "cr_tok": 0, "out_tok": 0,
+            "local_est_gw": 0.0, "local_est_cw": 0.0, "has_fallback_est": False,
+            "active_gw": 0.0, "span_gw": 0.0, "active_cw": 0.0, "span_cw": 0.0,
+            "long_gap_count": 0, "false_reset_count": 0,
+        }
+        week_sum = dict(today_sum)
+        ledger_rows_win = []
+        model_rows = []
+        recent_rows = []
+        missing_tok = 0
+
+    ledger_summary = {
+        "turns": sum(m["turns"] for m in model_rows),
+        "steps": sum(m["steps"] for m in model_rows),
+        "inTok": sum(m["inTok"] for m in model_rows),
+        "crTok": sum(m["crTok"] for m in model_rows),
+        "outTok": sum(m["outTok"] for m in model_rows),
+        "totalTok": sum(m["totalTok"] for m in model_rows),
+        "estGw": round(sum((m["estGw"] or 0.0) for m in model_rows if m["pool"] != "claude_gpt"), 4),
+        "estCg": round(sum((m["estGw"] or 0.0) for m in model_rows if m["pool"] == "claude_gpt"), 4),
+    }
+    recognized_rates = _build_recognized_model_rates(
+        ledger_rows,
+        weekly_rates,
+        model_samples,
+        rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
+    )
+
+    live_cutoff_ts = max(
+        now.timestamp() - 7.0 * 86400.0,
+        min(today_start, win_start_dt, quota_wk_start, cg_wk_start).timestamp(),
+    )
+    if viewing_live_account:
+        live_anchors = agy_usage.build_account_time_anchors(
+            mon_rows=mon_all_raw, ledger_rows=all_ledger_rows
+        )
+        live_rows = agy_usage.collect_live_unrecorded_turns(
+            all_ledger_rows,
+            live_cutoff_ts,
+            account_id=(selected_aid or None),
+            anchors=live_anchors,
+            fallback_account_id=live_aid or selected_aid,
+        )
+    else:
+        live_rows = []
+    attr_rows = ledger_rows + live_rows
+    live_steps_tot = sum(int((r.get("tokens") or {}).get("billedSteps") or 0) for r in live_rows)
+    max_live_ts = max((float(r.get("ts") or 0.0) for r in live_rows), default=0.0)
+    live_sig = (len(live_rows), live_steps_tot, round(max_live_ts, 1))
+
+    raw_clean_all = (
+        base_clean
+        if abs(five_h_to_w - 0.25) < 1e-4
+        else _clean_monitor_timeline_cached(
+            MONITOR_LOG, mon_all_raw, five_h_to_weekly=five_h_to_w, account_id=(selected_aid or None)
+        )
+    )
+    clean_all, _corr_meta = _apply_token_corr_cached(
+        mon_stat_key,
+        ledger_stat_key,
+        raw_clean_all,
+        attr_rows,
+        weekly_rates,
+        five_h_to_w,
+        rate_preset,
+        rate_schedules=rate_schedules,
+        live_sig=live_sig,
+        account_id=selected_aid,
+    )
+    if viewing_live_account:
+        effective_live_snap = _sanitize_live_snap_against_clean(effective_live_snap, clean_all)
+
+    # Dynamic multi-subscription pool rendering
+    pool_order, pools_out = _format_live_pools_out(effective_live_snap)
+    billing_mode = (effective_live_snap or {}).get("billingMode") or ("subscription" if pools_out else "offline")
+
+    mon_until_arg = win_end_ts if mon_shifted else None
+    mon_win = [
+        r for r in mon_all
+        if agy_monitor._row_ts(r) >= cutoff_ts
+        and (mon_until_arg is None or agy_monitor._row_ts(r) <= mon_until_arg)
+    ]
+    win_summary = agy_monitor.summarize_clean_rows(
+        mon_win, clean_all, since_ts=cutoff_ts, until_ts=(mon_until_arg + 1e-3 if mon_until_arg is not None else None)
+    )
+    all_summary = agy_monitor.summarize_clean_rows(mon_all, clean_all, include_raw_lists=False)
+    ok_ticks_all = sum(
+        1 for r in mon_all if isinstance(r, dict) and r.get("ok") and agy_monitor.is_valid_ok_record(r)
+    )
     today_mon_summary = agy_monitor.summarize_clean_rows(
-        mon_all, clean_all, since_ts=today_start.timestamp()
+        mon_all, clean_all, since_ts=today_start.timestamp(), include_raw_lists=False
     )
     wk_gem_summary = agy_monitor.summarize_clean_rows(
-        mon_all, clean_all, since_ts=quota_wk_start.timestamp()
+        mon_all, clean_all, since_ts=quota_wk_start.timestamp(), include_raw_lists=False
     )
     wk_cg_summary = (
         wk_gem_summary
         if cg_wk_start == quota_wk_start
         else agy_monitor.summarize_clean_rows(
-            mon_all, clean_all, since_ts=cg_wk_start.timestamp()
+            mon_all, clean_all, since_ts=cg_wk_start.timestamp(), include_raw_lists=False
         )
     )
     ts_24h = (now - timedelta(hours=24)).timestamp()
     ts_7d = (now - timedelta(days=7)).timestamp()
-    clean_24h = [c for c in clean_all if c["ts"] >= ts_24h]
-    clean_7d = [c for c in clean_all if c["ts"] >= ts_7d]
+    clean_24h = agy_monitor._slice_timeline_by_ts(clean_all, since_ts=ts_24h)
+    clean_7d = agy_monitor._slice_timeline_by_ts(clean_all, since_ts=ts_7d)
 
     rec_today = agy_usage.reconcile_shared_pools(
         attr_rows, mon_all, weekly_rates, today_start,
-        live_snap=live_snap, mon_summary=today_mon_summary,
+        live_snap=effective_live_snap, mon_summary=today_mon_summary,
         five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
         rate_schedules=rate_schedules,
     )
     rec_wk_gem = agy_usage.reconcile_shared_pools(
         attr_rows, mon_all, weekly_rates, quota_wk_start,
-        live_snap=live_snap, mon_summary=wk_gem_summary,
+        live_snap=effective_live_snap, mon_summary=wk_gem_summary,
         five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
         rate_schedules=rate_schedules,
     )
@@ -1042,14 +1768,15 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         if cg_wk_start == quota_wk_start
         else agy_usage.reconcile_shared_pools(
             attr_rows, mon_all, weekly_rates, cg_wk_start,
-            live_snap=live_snap, mon_summary=wk_cg_summary,
+            live_snap=effective_live_snap, mon_summary=wk_cg_summary,
             five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
             rate_schedules=rate_schedules,
         )
     )
     rec_win = agy_usage.reconcile_shared_pools(
         attr_rows, mon_all, weekly_rates, win_start_dt,
-        live_snap=live_snap, mon_summary=win_summary,
+        until_dt=(win_end_dt if mon_shifted else None),
+        live_snap=(None if mon_shifted else effective_live_snap), mon_summary=win_summary,
         five_h_to_weekly=five_h_to_w, rate_preset=rate_preset,
         rate_schedules=rate_schedules,
     )
@@ -1113,8 +1840,10 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         if is_win_rst or has_visible_delta:
             chg_candidates.append((c["orig_row"], c, is_win_rst))
 
+    mon_span_days = max(0.0, (win_end_ts - cutoff_ts) / 86400.0)
+    chg_cap = 100 if (window in ("30d", "all") or mon_span_days > 7.5) else 50
     recent_changes = []
-    for r, c_item, is_win_rst in reversed(chg_candidates[-50:]):
+    for r, c_item, is_win_rst in reversed(chg_candidates[-chg_cap:]):
         is_off = bool(c_item["offline_gap"])
         is_rst = bool(is_win_rst)
         is_idle = bool(c_item["idle"])
@@ -1147,11 +1876,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             }
         )
 
-    ui_version = ""
-    try:
-        ui_version = str(int(os.stat(os.path.join(SRC_DIR, "dashboard_ui.py")).st_mtime))
-    except OSError:
-        pass
+    ui_version = _get_ui_version()
 
     recent_fail_streak = 0
     for r in reversed(mon_all):
@@ -1159,18 +1884,70 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             break
         recent_fail_streak += 1
     transcript_sync_turns = sum(1 for r in ledger_rows if r.get("status") == "transcript_only")
+    legacy_alias_cur = get_legacy_account_alias(path=ACCOUNTS_PATH)
 
-    return {
+    bursts_24h = _build_external_bursts(
+        clean_24h,
+        attr_rows,
+        weekly_rates,
+        max_bursts=24,
+        five_h_ratio=gem_ratio,
+        rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
+    )
+    bursts_7d = _build_external_bursts(
+        clean_7d,
+        attr_rows,
+        weekly_rates,
+        max_bursts=60,
+        five_h_ratio=gem_ratio,
+        rate_preset=rate_preset,
+        rate_schedules=rate_schedules,
+    )
+    if window == "24h" and not mon_shifted:
+        bursts_win = bursts_24h
+    elif window == "7d" and not mon_shifted:
+        bursts_win = bursts_7d
+    else:
+        bursts_win = _build_external_bursts(
+            clean_win,
+            attr_rows,
+            weekly_rates,
+            max_bursts=120 if (window in ("30d", "all") or mon_span_days > 7.5) else (60 if (window == "7d" or mon_span_days > 2.0) else 24),
+            five_h_ratio=gem_ratio,
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
+        )
+
+    payload = {
         "ok": True,
+        "partial": False,
+        "fromCache": False,
         "uiVersion": ui_version,
         "generatedAt": now.strftime("%Y-%m-%d %H:%M:%S"),
         "hookEnabled": agy_usage.get_hook_enabled(HOOKS_JSON_PATH),
         "ratePreset": rate_preset,
-        "live": {
-            "source": (live_snap or {}).get("source") or "offline",
+        "account": {
+            "selectedId": selected_aid,
+            "requestedId": req_acct_str,
+            "activeId": active_aid,
+            "isViewingActive": viewing_live_account,
+            "label": selected_label,
+            "plan": selected_plan,
+            "planName": selected_plan_name,
             "billingMode": billing_mode,
-            "plan": (live_snap or {}).get("plan") or "",
-            "ms": live_ms,
+            "lastSeenIso": str(selected_acct.get("lastSeenIso") or ""),
+            "legacyAccountId": legacy_alias_cur,
+            "hasUnclaimedLegacy": any(bool(a.get("isLegacy")) for a in accounts_list),
+            "accounts": accounts_list,
+        },
+        "live": {
+            "source": (effective_live_snap or {}).get("source") or "offline",
+            "billingMode": billing_mode,
+            "plan": (effective_live_snap or {}).get("plan") or selected_plan,
+            "planName": (effective_live_snap or {}).get("planName") or selected_plan_name,
+            "updatedAt": (effective_live_snap or {}).get("updatedAt") or str(selected_acct.get("lastSeenIso") or ""),
+            "ms": live_ms if viewing_live_account else 0,
             "poolOrder": pool_order,
             "pools": pools_out,
         },
@@ -1230,8 +2007,28 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
         "liveOverlay": live_overlay,
         "monitor": {
             "window": window,
+            "windowRange": {
+                "startIso": win_start_dt.strftime("%Y-%m-%d %H:%M"),
+                "endIso": win_end_dt.strftime("%Y-%m-%d %H:%M"),
+                "startDate": win_start_dt.strftime("%Y-%m-%d"),
+                "endDate": win_end_dt.strftime("%Y-%m-%d"),
+                "startTs": round(cutoff_ts, 1),
+                "endTs": round(win_end_ts, 1),
+                "earliestIso": (
+                    datetime.fromtimestamp(earliest_mon_ts).strftime("%Y-%m-%d %H:%M")
+                    if earliest_mon_ts
+                    else ""
+                ),
+                "earliestDate": (
+                    datetime.fromtimestamp(earliest_mon_ts).strftime("%Y-%m-%d")
+                    if earliest_mon_ts
+                    else ""
+                ),
+                "hasOlder": bool(window != "all" and earliest_mon_ts and earliest_mon_ts < cutoff_ts - 60.0),
+                "shifted": mon_shifted,
+            },
             "totalTicksAll": all_summary["total_rows"],
-            "okTicksAll": len(all_summary["ok_rows"]),
+            "okTicksAll": ok_ticks_all,
             "totalTicksWin": win_summary["total_rows"],
             "okTicksWin": len(win_summary["ok_rows"]),
             "changeCountWin": len(win_summary["chg_rows"]),
@@ -1259,7 +2056,7 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             "series": _downsample_clean_series(clean_win),
             "buckets": _build_attribution_buckets(
                 window,
-                now,
+                win_end_dt,
                 win_start_dt,
                 attr_rows,
                 clean_win,
@@ -1267,36 +2064,34 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
                 rate_preset=rate_preset,
                 rate_schedules=rate_schedules,
             ),
-            "externalBursts": _build_external_bursts(
-                clean_win,
-                attr_rows,
-                weekly_rates,
-                max_bursts=60 if window == "7d" else 24,
-                five_h_ratio=gem_ratio,
-                rate_preset=rate_preset,
-                rate_schedules=rate_schedules,
-            ),
-            "externalBursts24h": _build_external_bursts(
-                clean_24h,
-                attr_rows,
-                weekly_rates,
-                max_bursts=24,
-                five_h_ratio=gem_ratio,
-                rate_preset=rate_preset,
-                rate_schedules=rate_schedules,
-            ),
-            "externalBursts7d": _build_external_bursts(
-                clean_7d,
-                attr_rows,
-                weekly_rates,
-                max_bursts=60,
-                five_h_ratio=gem_ratio,
-                rate_preset=rate_preset,
-                rate_schedules=rate_schedules,
-            ),
+            "externalBursts": bursts_win,
+            "externalBursts24h": bursts_24h,
+            "externalBursts7d": bursts_7d,
             "recentChanges": recent_changes,
         },
         "models": model_rows,
+        "ledgerWindow": ledger_window,
+        "ledgerRange": {
+            "startIso": l_start_dt.strftime("%Y-%m-%d %H:%M"),
+            "endIso": l_end_dt.strftime("%Y-%m-%d %H:%M"),
+            "startDate": l_start_dt.strftime("%Y-%m-%d"),
+            "endDate": l_end_dt.strftime("%Y-%m-%d"),
+            "startTs": round(l_start_ts, 1),
+            "endTs": round(l_end_ts, 1),
+            "earliestIso": (
+                datetime.fromtimestamp(earliest_ledger_ts).strftime("%Y-%m-%d %H:%M")
+                if earliest_ledger_ts
+                else ""
+            ),
+            "earliestDate": (
+                datetime.fromtimestamp(earliest_ledger_ts).strftime("%Y-%m-%d")
+                if earliest_ledger_ts
+                else ""
+            ),
+            "hasOlder": bool(ledger_window != "all" and earliest_ledger_ts and earliest_ledger_ts < l_start_ts - 60.0),
+            "shifted": led_shifted,
+        },
+        "ledgerSummary": ledger_summary,
         "cacheFilterVersion": app_ver_info.get("version") or "",
         "cacheFilterSince": app_ver_info.get("sinceIso") or "",
         "recentTurns": recent_rows,
@@ -1309,39 +2104,51 @@ def build_dashboard_payload(window="24h", recent_n=25, live=True):
             "platform": sys.platform,
             "pythonVersion": sys.version.split()[0],
             "billingMode": billing_mode,
-            "plan": (live_snap or {}).get("plan") or "",
+            "plan": (effective_live_snap or {}).get("plan") or selected_plan,
+            "planName": (effective_live_snap or {}).get("planName") or selected_plan_name,
+            "accountId": selected_aid,
+            "accountLabel": selected_label,
+            "accountCount": len(accounts_list),
             "ratePreset": rate_preset,
             "poolKeys": pool_order,
             "geminiRatio": {"ratio": round(gem_ratio, 4), "samples": gem_n, "calibrated": gem_cal},
             "cgRatio": {"ratio": round(cg_ratio, 4), "samples": cg_n, "calibrated": cg_cal},
+            "modelRates": recognized_rates,
             "ledgerCount": len(ledger_rows),
             "transcriptSyncTurns": transcript_sync_turns,
             "monitorCount": len(mon_all),
             "consecutiveMonFailures": recent_fail_streak,
         },
     }
+    if (live or live_snap_override is not None or not viewing_live_account) and (
+        pools_out or billing_mode == "paygo"
+    ):
+        _store_overview_cache(selected_aid, viewing_live_account, legacy_alias_cur, payload)
+    return payload
 
 
-def _render_in_memory_summary(lang="zh-CN"):
+def _render_in_memory_summary(lang="zh-CN", account_id=None):
     """Build a crisp plain-text summary strictly in memory (zero disk writes)."""
-    payload = build_dashboard_payload(window="24h", recent_n=10, live=False)
+    payload = build_dashboard_payload(window="24h", recent_n=10, live=False, account_id=account_id)
     is_en = str(lang or "").lower().startswith("en")
     diag = payload["diagnostics"]
+    acct = payload.get("account") or {}
     rec_wk = payload["reconciliation"]["week"]
     gem = rec_wk["gemini"]
     cg = rec_wk["claude_gpt"]
     today_p = payload["periods"]["today"]
     week_p = payload["periods"]["week"]
 
+    acct_tag = acct.get("label") or acct.get("selectedId") or "-"
     lines = []
     if is_en:
         lines.append(f"Antigravity Usage Monitor Summary ({payload['generatedAt']})")
         lines.append(
-            f"Version: v{diag['version']} | Billing: {diag['billingMode']} | Preset: {diag.get('ratePreset', 'none')} | Gemini 5h:Weekly = {diag['geminiRatio']['ratio']:.2f}:1"
+            f"Version: v{diag['version']} | Account: {acct_tag} | Billing: {diag['billingMode']} | Preset: {diag.get('ratePreset', 'none')} | Gemini 5h:Weekly = {diag['geminiRatio']['ratio']:.2f}:1"
         )
         lines.append("")
         lines.append(f"[Today] Turns/Steps: {today_p['turns']}/{today_p['steps']} | Tokens: {today_p['inTok']:,}/{today_p['crTok']:,}/{today_p['outTok']:,} | Local Est: -{today_p['localEst']:.4f}%")
-        lines.append(f"[This Week] Turns/Steps: {week_p['turns']}/{week_p['steps']} | Gemini Total: -{gem['poolTotal']:.3f}% (Local: -{gem['localEst']:.4f}%, External: -{gem['externalTotal']:.4f}%, Sleep: -{gem['monOffline']:.4f}%)")
+        lines.append(f"[This Week] Turns/Steps: {week_p['turns']}/{week_p['steps']} | Gemini Total: -{gem['poolTotal']:.3f}% (Local: -{gem['localEst']:.4f}%, External: -{gem['externalTotal']:.4f}%, Offline: -{gem['monOffline']:.4f}%)")
         if float(gem.get("tokenCorrectedGw") or 0.0) > 0.01:
             lines.append(f"  * Adjusted {gem['tokenCorrectedGw']:.2f}% pre-reservation shift via local tokens")
         if float(gem.get("pendingPreReservation") or 0.0) > 0.05:
@@ -1361,11 +2168,11 @@ def _render_in_memory_summary(lang="zh-CN"):
     else:
         lines.append(f"Antigravity Usage Monitor 用量摘要 ({payload['generatedAt']})")
         lines.append(
-            f"版本: v{diag['version']} | 计费模式: {diag['billingMode']} | 单价预设: {diag.get('ratePreset', 'none')} | Gemini 5h:周 比例 = {diag['geminiRatio']['ratio']:.2f}:1"
+            f"版本: v{diag['version']} | 账号: {acct_tag} | 计费模式: {diag['billingMode']} | 单价预设: {diag.get('ratePreset', 'none')} | Gemini 5h:周 比例 = {diag['geminiRatio']['ratio']:.2f}:1"
         )
         lines.append("")
         lines.append(f"[今日] 对话/步数: {today_p['turns']}/{today_p['steps']} | Token(In/Cache/Out): {today_p['inTok']:,}/{today_p['crTok']:,}/{today_p['outTok']:,} | 本机理论: -{today_p['localEst']:.4f}%")
-        lines.append(f"[本周] 对话/步数: {week_p['turns']}/{week_p['steps']} | Gemini 全池: -{gem['poolTotal']:.3f}% (本机: -{gem['localEst']:.4f}%, 他人: -{gem['externalTotal']:.4f}%, 休眠: -{gem['monOffline']:.4f}%)")
+        lines.append(f"[本周] 对话/步数: {week_p['turns']}/{week_p['steps']} | Gemini 全池: -{gem['poolTotal']:.3f}% (本机: -{gem['localEst']:.4f}%, 他人: -{gem['externalTotal']:.4f}%, 离线时: -{gem['monOffline']:.4f}%)")
         if float(gem.get("tokenCorrectedGw") or 0.0) > 0.01:
             lines.append(f"  * 已按本机 Token 修正预扣错位 {gem['tokenCorrectedGw']:.2f}%")
         if float(gem.get("pendingPreReservation") or 0.0) > 0.05:
@@ -1411,19 +2218,32 @@ def _parse_optional_int(val):
     return int(val)
 
 
+def _parse_optional_float(val):
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def perform_action(action, params=None):
     """Execute safe maintenance and read-only session telemetry actions triggered from the sidebar UI."""
     params = params or {}
+    account_id = str(params.get("accountId") or "").strip() or None
     if action == "sessions_overview":
         st_mod = _get_session_telemetry_module()
         return st_mod.build_sessions_overview(
-            window=str(params.get("window") or "week"),
+            window=str(params.get("window") or "7d"),
             project=str(params.get("project") or ""),
             query=str(params.get("query") or ""),
             sort_by=str(params.get("sortBy") or "tree_quota"),
             limit=int(params.get("limit") or 50),
             group_orphans=bool(params.get("groupOrphans", True)),
             days=_parse_optional_int(params.get("days")),
+            since_ts=_parse_optional_float(params.get("sinceTs")),
+            until_ts=_parse_optional_float(params.get("untilTs")),
+            account_id=account_id,
         )
     if action == "session_detail":
         st_mod = _get_session_telemetry_module()
@@ -1434,6 +2254,9 @@ def perform_action(action, params=None):
             top_tools=int(params.get("topTools") or 12),
             days=_parse_optional_int(params.get("days")),
             group_orphans=bool(params.get("groupOrphans", True)),
+            since_ts=_parse_optional_float(params.get("sinceTs")),
+            until_ts=_parse_optional_float(params.get("untilTs")),
+            account_id=account_id,
         )
     if action == "export_summary":
         lang = str(params.get("lang") or "zh-CN")
@@ -1442,7 +2265,7 @@ def perform_action(action, params=None):
             "ok": True,
             "action": action,
             "filename": f"agy-usage-summary-{today_str}.txt",
-            "content": _render_in_memory_summary(lang=lang),
+            "content": _render_in_memory_summary(lang=lang, account_id=account_id),
         }
     if action == "backfill":
         buf = io.StringIO()
@@ -1463,15 +2286,51 @@ def perform_action(action, params=None):
             "hookEnabled": agy_usage.get_hook_enabled(HOOKS_JSON_PATH),
             "message": buf.getvalue().strip() or ("Enabled (ON)" if new_val else "Paused (OFF)"),
         }
+    if action == "claim_legacy":
+        mon_raw = _load_monitor_rows_cached(MONITOR_LOG)
+        led_raw = agy_usage.load_raw_ledger_cached(LEDGER_PATH)
+        live_snap_cl, _ = fetch_quota_best(timeout_sec=2.0)
+        req_aid = None if (not account_id or account_id.lower() in ("auto", LEGACY_ACCOUNT_ID)) else account_id
+        target_aid = agy_usage.resolve_active_account_id(
+            requested_account_id=req_aid, mon_rows=mon_raw, ledger_rows=led_raw, live_snap=live_snap_cl
+        )
+        if not target_aid or target_aid == LEGACY_ACCOUNT_ID:
+            return {"ok": False, "error": "no_real_account_for_legacy_claim"}
+        set_legacy_account_alias(target_aid, path=ACCOUNTS_PATH, disable_auto_claim=False)
+        _clear_caches()
+        return {
+            "ok": True,
+            "action": action,
+            "legacyAccountId": target_aid,
+            "message": f"Legacy history linked to {target_aid}",
+        }
+    if action == "unclaim_legacy":
+        set_legacy_account_alias("", path=ACCOUNTS_PATH, disable_auto_claim=True)
+        _clear_caches()
+        return {
+            "ok": True,
+            "action": action,
+            "legacyAccountId": "",
+            "message": "Legacy history unlinked",
+        }
     if action == "set_preset":
         preset = str(params.get("preset") or "none").strip()
         if preset not in agy_usage.VALID_RATE_PRESETS:
             return {"ok": False, "error": f"invalid_preset:{preset}"}
-        chosen = agy_usage.set_rate_preset(preset)
+        target_aid = None
+        if account_id and account_id.lower() != "auto":
+            mon_raw = _load_monitor_rows_cached(MONITOR_LOG)
+            led_raw = agy_usage.load_raw_ledger_cached(LEDGER_PATH)
+            target_aid = agy_usage.resolve_active_account_id(
+                requested_account_id=account_id, mon_rows=mon_raw, ledger_rows=led_raw
+            )
+        chosen = agy_usage.set_rate_preset(preset, account_id=target_aid)
+        _clear_caches()
         return {
             "ok": True,
             "action": action,
+            "accountId": target_aid or "",
             "ratePreset": chosen,
-            "message": f"Rate preset updated: {chosen}",
+            "message": f"Rate preset updated: {chosen}" + (f" ({target_aid})" if target_aid else ""),
         }
     return {"ok": False, "error": f"unknown_action:{action}"}

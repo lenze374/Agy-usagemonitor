@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -307,6 +307,8 @@ class AgyUsageMonitorTests(unittest.TestCase):
                 return json.dumps(sample_resp).encode("utf-8")
 
         def fake_urlopen(req, timeout=0):
+            if "GetUserStatus" in req.full_url:
+                raise RuntimeError("simulated GetUserStatus unavailable")
             seen_bodies.append(req.data)
             if len(seen_bodies) == 1:
                 raise RuntimeError("simulated forceRefresh error")
@@ -318,6 +320,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertIsNotNone(snap)
         self.assertEqual(seen_bodies, [b'{"forceRefresh":true}', b"{}"])
         self.assertAlmostEqual(snap["pools"]["gemini_weekly"]["usedPercent"], 10.0, places=5)
+        self.assertEqual(snap["accountId"], "")
 
     def test_monitor_ignores_stale_backward_resets_at_flaps(self):
         rows = [
@@ -660,21 +663,21 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(len(chgs), 1)
         self.assertAlmostEqual(chgs[0]["dgw"], 0.10, places=4)
         self.assertIn("diagnostics", payload)
-        self.assertEqual(payload["diagnostics"]["version"], "0.3.1")
+        self.assertEqual(payload["diagnostics"]["version"], "0.4.0")
 
         # Verify in-memory summary generation writes zero files
         before_files = set(os.listdir(self.data_dir))
         for lang in ("zh-CN", "en"):
             res = self.dashboard_data.perform_action("export_summary", {"lang": lang})
             self.assertTrue(res["ok"])
-            self.assertIn("0.3.1", res["content"])
+            self.assertIn("0.4.0", res["content"])
         self.assertEqual(set(os.listdir(self.data_dir)), before_files)
 
         # Verify bilingual UI markers & zero host CSS regressions
         html = self.dashboard_ui.DASHBOARD_HTML
         self.assertNotIn("var(--muted)", html)
         self.assertNotIn('preserveAspectRatio="none"', html)
-        for token in ("rem.toFixed(3)", "fmtNegDelta(r.dg5)", "Remaining Quota", "当前剩余额度", "paygoNotice"):
+        for token in ("rem.toFixed(3)", "fmtNegDelta(r.dgw)", "Remaining Quota", "当前剩余额度", "paygoNotice"):
             self.assertIn(token, html)
 
     def test_sidecar_hot_reload_cascades_upstream_to_downstream(self):
@@ -728,9 +731,9 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(pkg["sha256Path"]))
         with zipfile.ZipFile(pkg["zipPath"], "r") as zf:
             names = set(zf.namelist())
-            self.assertIn("agy-usagemonitor-0.3.1/src/sidecar_daemon.py", names)
-            self.assertIn("agy-usagemonitor-0.3.1/scripts/manage.py", names)
-            self.assertIn("agy-usagemonitor-0.3.1/plugin/plugin.json", names)
+            self.assertIn("agy-usagemonitor-0.4.0/src/sidecar_daemon.py", names)
+            self.assertIn("agy-usagemonitor-0.4.0/scripts/manage.py", names)
+            self.assertIn("agy-usagemonitor-0.4.0/plugin/plugin.json", names)
 
         h = hashlib.sha256()
         with open(pkg["zipPath"], "rb") as f:
@@ -1310,7 +1313,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
             payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
             summary_txt = self.dashboard_data._render_in_memory_summary(lang="en")
 
-        self.assertEqual(payload["diagnostics"]["version"], "0.3.1")
+        self.assertEqual(payload["diagnostics"]["version"], "0.4.0")
         self.assertEqual(payload["cacheFilterVersion"], "9.9.9-test")
         c_row = next(m for m in payload["models"] if m["model"] == "claude-opus-5-5-high")
         self.assertEqual(c_row["pool"], "claude_gpt")
@@ -2388,6 +2391,23 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertIn("if (optProjAll) optProjAll.textContent = t.optProjAll;", html)
         self.assertIn("s.isSyntheticGroup ? t.sessBgGroupTitle(fmtProjName(s.projectName)) : s.title", html)
 
+        # Orange Claude/GPT trend palette, weekly-only statistics, unified ranges & model rates table
+        self.assertIn("--um-cg: #ea580c;", html)
+        self.assertIn("--um-cg: #fb923c;", html)
+        self.assertNotIn('id="thChgG5"', html)
+        self.assertNotIn('id="dotG5"', html)
+        self.assertNotIn('id="btnWinToday"', html)
+        self.assertNotIn('id="btnSwinToday"', html)
+        self.assertNotIn('id="btnWin30d"', html)
+        self.assertNotIn('id="btnMonPrev"', html)
+        for token in (
+            'id="btnWin24h"', 'id="btnWin7d"', 'id="btnWinCustom"', 'id="monDateStart"', 'id="monDateEnd"',
+            'id="ledgerWinGroup"', 'id="btnLwin24h"', 'id="btnLwin7d"', 'id="btnLwinCustom"', 'id="ledDateStart"', 'id="ledDateEnd"',
+            'id="btnSwin24h"', 'id="btnSwin7d"', 'id="btnSwinCustom"', 'id="sessDateStart"', 'id="sessDateEnd"',
+            'id="secRatesTitle"', 'id="thRateIn"', 'id="thRateCache"', 'id="thRateOut"', 'id="ratesBody"', 'buildGroupedModelRates', 'splitModelTier',
+        ):
+            self.assertIn(token, html)
+
         html_ids = set(re.findall(r"""id=["']([^"']+)["']""", html))
         m_apply = re.search(r"function applyStaticI18n\(\)\s*\{(.*?)\n    \}", html, re.S)
         self.assertIsNotNone(m_apply)
@@ -2395,6 +2415,1019 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(len(called_ids) > 0)
         for cid in called_ids:
             self.assertIn(cid, html_ids)
+
+    def test_unified_ranges_historical_stepping_ledger_slicing_and_model_rates(self):
+        now_dt = datetime.now().replace(microsecond=0)
+        old_dt = now_dt - timedelta(days=12)
+        recent_dt = now_dt - timedelta(hours=3)
+        resets_ok = {"g5": "2099-01-01T18:00:00Z", "gw": "2099-01-07T07:00:00Z", "c5": "", "cw": ""}
+
+        mon_rows = [
+            {
+                "ts": old_dt.timestamp(),
+                "iso": old_dt.astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": 10.0,
+                "localActive": 1,
+                "g5": 0.0,
+                "gw": 1.0,
+                "c5": 0.0,
+                "cw": 0.0,
+                "events": [],
+                "resets": resets_ok,
+            },
+            {
+                "ts": old_dt.timestamp() + 120.0,
+                "iso": (old_dt + timedelta(seconds=120)).astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": 10.0,
+                "localActive": 1,
+                "g5": 2.0,
+                "gw": 1.5,
+                "c5": 0.0,
+                "cw": 0.0,
+                "events": [],
+                "resets": resets_ok,
+            },
+            {
+                "ts": recent_dt.timestamp(),
+                "iso": recent_dt.astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": 10.0,
+                "localActive": 1,
+                "g5": 0.0,
+                "gw": 2.0,
+                "c5": 0.0,
+                "cw": 0.0,
+                "events": [],
+                "resets": resets_ok,
+            },
+            {
+                "ts": recent_dt.timestamp() + 120.0,
+                "iso": (recent_dt + timedelta(seconds=120)).astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": 10.0,
+                "localActive": 1,
+                "g5": 1.0,
+                "gw": 2.25,
+                "c5": 0.0,
+                "cw": 0.0,
+                "events": [],
+                "resets": resets_ok,
+            },
+        ]
+        with open(self.paths.MONITOR_LOG, "w", encoding="utf-8") as f:
+            for row in mon_rows:
+                f.write(json.dumps(row) + "\n")
+
+        ledger_rows = [
+            {
+                "ts": old_dt.timestamp() + 120.0,
+                "startTs": old_dt.timestamp(),
+                "startIso": old_dt.astimezone().isoformat(timespec="seconds"),
+                "endIso": (old_dt + timedelta(seconds=120)).astimezone().isoformat(timespec="seconds"),
+                "durationSec": 120.0,
+                "conversationId": "conv_old_1",
+                "workspace": "OldProj",
+                "model": "gemini-4-neon-medium",
+                "invocations": 1,
+                "status": "ok",
+                "pools": {
+                    "gemini_5h": {"start": 0.0, "end": 2.0, "delta": 2.0, "reset": False, "resetsAt": resets_ok["g5"]},
+                    "gemini_weekly": {"start": 1.0, "end": 1.5, "delta": 0.5, "reset": False, "resetsAt": resets_ok["gw"]},
+                },
+                "tokens": {"input": 1000000, "cacheRead": 0, "output": 0, "total": 1000000, "billedSteps": 1},
+                "tokenSteps": [{"step": 1, "in": 1000000, "cache": 0, "out": 0, "model": "gemini-4-neon-medium"}],
+            },
+            {
+                "ts": recent_dt.timestamp() + 120.0,
+                "startTs": recent_dt.timestamp(),
+                "startIso": recent_dt.astimezone().isoformat(timespec="seconds"),
+                "endIso": (recent_dt + timedelta(seconds=120)).astimezone().isoformat(timespec="seconds"),
+                "durationSec": 120.0,
+                "conversationId": "conv_new_1",
+                "workspace": "NewProj",
+                "model": "gemini-4-hydrogen-medium",
+                "invocations": 1,
+                "status": "ok",
+                "pools": {
+                    "gemini_5h": {"start": 0.0, "end": 1.0, "delta": 1.0, "reset": False, "resetsAt": resets_ok["g5"]},
+                    "gemini_weekly": {"start": 2.0, "end": 2.25, "delta": 0.25, "reset": False, "resetsAt": resets_ok["gw"]},
+                },
+                "tokens": {"input": 1000000, "cacheRead": 0, "output": 0, "total": 1000000, "billedSteps": 1},
+                "tokenSteps": [{"step": 1, "in": 1000000, "cache": 0, "out": 0, "model": "gemini-4-hydrogen-medium"}],
+            },
+        ]
+        with open(self.paths.LEDGER_PATH, "w", encoding="utf-8") as f:
+            for row in ledger_rows:
+                f.write(json.dumps(row) + "\n")
+        self.dashboard_data._clear_caches()
+
+        # 30d & all expose old monitor data; 24h ledger slice keeps only recent model while diagnostics.modelRates keeps all
+        p_30d = self.dashboard_data.build_dashboard_payload(
+            window="30d", recent_n=10, live=False, ledger_window="24h"
+        )
+        self.assertEqual(p_30d["monitor"]["window"], "30d")
+        self.assertEqual(len(p_30d["monitor"]["series"]), 4)
+        self.assertEqual(p_30d["ledgerWindow"], "24h")
+        self.assertTrue(p_30d["ledgerRange"]["hasOlder"])
+        self.assertEqual([m["model"] for m in p_30d["models"]], ["gemini-4-hydrogen-medium"])
+        self.assertEqual(len(p_30d["recentTurns"]), 1)
+        rate_models = {r["model"]: r for r in p_30d["diagnostics"]["modelRates"]}
+        self.assertIn("gemini-4-neon-medium", rate_models)
+        self.assertIn("gemini-4-hydrogen-medium", rate_models)
+        self.assertAlmostEqual(rate_models["gemini-4-neon-medium"]["rateWeekly"], 0.5, places=3)
+        self.assertAlmostEqual(rate_models["gemini-4-neon-medium"]["rateIn"], 0.5, places=3)
+        self.assertAlmostEqual(rate_models["gemini-4-neon-medium"]["rateCache"], 0.025, places=4)
+        self.assertAlmostEqual(rate_models["gemini-4-neon-medium"]["rateOut"], 2.5, places=3)
+        self.assertAlmostEqual(rate_models["gemini-4-hydrogen-medium"]["rateWeekly"], 0.25, places=3)
+
+        # Custom [since_ts, until_ts] selects only OldProj
+        custom_start = (old_dt - timedelta(days=1)).timestamp()
+        custom_end = (old_dt + timedelta(days=2)).timestamp()
+        p_old = self.dashboard_data.build_dashboard_payload(
+            window="custom",
+            recent_n=10,
+            live=False,
+            since_ts=custom_start,
+            until_ts=custom_end,
+            ledger_window="custom",
+            ledger_since_ts=custom_start,
+            ledger_until_ts=custom_end,
+        )
+        self.assertEqual(p_old["monitor"]["window"], "custom")
+        self.assertTrue(p_old["monitor"]["windowRange"]["shifted"])
+        self.assertEqual(len(p_old["monitor"]["series"]), 2)
+        self.assertEqual(p_old["ledgerWindow"], "custom")
+        self.assertEqual([m["model"] for m in p_old["models"]], ["gemini-4-neon-medium"])
+
+        # Session telemetry supports custom [since_ts, until_ts]
+        self._seed_session_telemetry_fixture()
+        self.dashboard_data._clear_caches()
+        ov_custom = self.session_telemetry.build_sessions_overview(
+            window="custom", since_ts=(now_dt - timedelta(days=30)).timestamp()
+        )
+        self.assertEqual(ov_custom["window"], "custom")
+        self.assertGreaterEqual(ov_custom["summary"]["rootSessions"], 1)
+        ov_past = self.session_telemetry.build_sessions_overview(
+            window="custom",
+            since_ts=(now_dt - timedelta(days=20)).timestamp(),
+            until_ts=(now_dt - timedelta(days=5)).timestamp(),
+        )
+        self.assertTrue(ov_past["shifted"])
+        # Only the 15-day-old fixture root falls inside [now-20d, now-5d]
+        self.assertEqual(ov_past["summary"]["rootSessions"], 1)
+        ov_empty = self.session_telemetry.build_sessions_overview(
+            window="custom",
+            since_ts=(now_dt - timedelta(days=4)).timestamp(),
+            until_ts=(now_dt - timedelta(days=2)).timestamp(),
+        )
+        self.assertEqual(ov_empty["summary"]["rootSessions"], 0)
+
+    def test_account_identity_derivation_and_email_masking(self):
+        import urllib.request
+
+        self.assertEqual(self.common.mask_email("alice.smith@example.com"), "al***h@example.com")
+        self.assertEqual(self.common.mask_email("bob@example.com"), "b***@example.com")
+        self.assertEqual(self.common.mask_email("a@example.com"), "*@example.com")
+        self.assertEqual(self.common.mask_email("Jane Doe"), "Ja***")
+
+        us_payload = {
+            "userStatus": {
+                "email": "Alice.Smith@example.com",
+                "name": "Alice Smith",
+                "userTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                "planStatus": {"planInfo": {"teamsTier": "TEAMS_TIER_PRO", "planName": "Pro"}},
+            }
+        }
+        ident = self.common.derive_account_identity(us_payload)
+        self.assertTrue(ident["accountId"].startswith("acct_"))
+        self.assertEqual(ident["accountLabel"], "Al***h@example.com")
+        self.assertEqual(ident["plan"], "g1-pro-tier")
+        self.assertEqual(ident["planName"], "Google AI Pro")
+        self.assertNotIn("alice.smith@example.com", json.dumps(ident).lower())
+
+        class _Resp:
+            status = 200
+
+            def __init__(self, obj):
+                self._b = json.dumps(obj).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._b
+
+        def fake_urlopen(req, timeout=0):
+            if "GetUserStatus" in req.full_url:
+                return _Resp(us_payload)
+            return _Resp(
+                {
+                    "response": {
+                        "groups": [
+                            {
+                                "buckets": [
+                                    {"bucketId": "gemini-weekly", "remainingFraction": 0.98, "resetTime": "2026-12-26T04:58:55Z"},
+                                    {"bucketId": "gemini-5h", "remainingFraction": 0.92, "resetTime": "2026-12-19T09:58:55Z"},
+                                ]
+                            }
+                        ]
+                    }
+                }
+            )
+
+        self.common.clear_user_status_cache()
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            snap = self.common.fetch_ls_quota(ls_addr="127.0.0.1:9999", csrf_token="tok", timeout_sec=2.0)
+
+        self.assertEqual(snap["accountId"], ident["accountId"])
+        self.assertEqual(snap["accountLabel"], "Al***h@example.com")
+        self.assertEqual(snap["plan"], "g1-pro-tier")
+        self.assertEqual(snap["planName"], "Google AI Pro")
+
+        reg_path = os.path.join(self.tmp.name, "accounts.json")
+        self.common.record_account_seen(
+            snap["accountId"],
+            account_label=snap["accountLabel"],
+            plan=snap["plan"],
+            plan_name=snap["planName"],
+            billing_mode="subscription",
+            path=reg_path,
+        )
+        with open(reg_path, "r", encoding="utf-8") as rf:
+            raw_reg = rf.read()
+        self.assertNotIn("alice.smith@example.com", raw_reg.lower())
+        self.assertNotIn("Alice Smith", raw_reg)
+        reg = self.common.load_accounts_registry(path=reg_path)
+        self.assertEqual(reg["lastActiveAccountId"], ident["accountId"])
+
+    def test_multi_account_monitor_isolation_and_earlier_reset_no_stale_drop(self):
+        aid_a = "acct_aaaaaaaaaaaa"
+        aid_b = "acct_bbbbbbbbbbbb"
+        base_ts = datetime(2026, 12, 19, 12, 0, 0).timestamp()
+
+        snaps = [
+            {
+                "accountId": aid_a, "accountLabel": "aa***a@ex.com", "plan": "g1-ultra-tier", "planName": "Google AI Ultra",
+                "billingMode": "subscription",
+                "pools": {
+                    "gemini_5h": {"usedPercent": 10.0, "resetsAt": "2026-12-19T10:00:00Z"},
+                    "gemini_weekly": {"usedPercent": 86.0, "resetsAt": "2026-12-26T04:00:00Z"},
+                    "claude_gpt_5h": {"usedPercent": 0.0, "resetsAt": ""},
+                    "claude_gpt_weekly": {"usedPercent": 1.86, "resetsAt": "2026-12-25T10:00:00Z"},
+                },
+            },
+            {
+                # Account B has an EARLIER reset than Account A (12-19 vs 12-26) and cw=0
+                "accountId": aid_b, "accountLabel": "bb***b@ex.com", "plan": "g1-pro-tier", "planName": "Google AI Pro",
+                "billingMode": "subscription",
+                "pools": {
+                    "gemini_5h": {"usedPercent": 1.0, "resetsAt": "2026-12-19T08:00:00Z"},
+                    "gemini_weekly": {"usedPercent": 0.5, "resetsAt": "2026-12-19T22:00:00Z"},
+                    "claude_gpt_5h": {"usedPercent": 0.0, "resetsAt": ""},
+                    "claude_gpt_weekly": {"usedPercent": 0.0, "resetsAt": ""},
+                },
+            },
+            {
+                "accountId": aid_b, "accountLabel": "bb***b@ex.com", "plan": "g1-pro-tier", "planName": "Google AI Pro",
+                "billingMode": "subscription",
+                "pools": {
+                    "gemini_5h": {"usedPercent": 3.0, "resetsAt": "2026-12-19T08:00:00Z"},
+                    "gemini_weekly": {"usedPercent": 1.0, "resetsAt": "2026-12-19T22:00:00Z"},
+                    "claude_gpt_5h": {"usedPercent": 0.0, "resetsAt": ""},
+                    "claude_gpt_weekly": {"usedPercent": 0.0, "resetsAt": ""},
+                },
+            },
+            {
+                # Switch back to Account A
+                "accountId": aid_a, "accountLabel": "aa***a@ex.com", "plan": "g1-ultra-tier", "planName": "Google AI Ultra",
+                "billingMode": "subscription",
+                "pools": {
+                    "gemini_5h": {"usedPercent": 12.0, "resetsAt": "2026-12-19T10:00:00Z"},
+                    "gemini_weekly": {"usedPercent": 86.5, "resetsAt": "2026-12-26T04:00:00Z"},
+                    "claude_gpt_5h": {"usedPercent": 0.0, "resetsAt": ""},
+                    "claude_gpt_weekly": {"usedPercent": 1.86, "resetsAt": "2026-12-25T10:00:00Z"},
+                },
+            },
+        ]
+        recs = []
+        for idx, sn in enumerate(snaps):
+            with mock.patch.object(self.agy_monitor, "fetch_quota_best", return_value=(sn, 10)), mock.patch.object(
+                time, "time", return_value=base_ts + idx * 60.0
+            ):
+                recs.append(self.agy_monitor.run_tick())
+
+        self.assertEqual(recs[0]["accountId"], aid_a)
+        self.assertNotIn("account_switch", recs[0]["events"])
+        # Switch A -> B must emit account_switch, NOT stale_replica or rollback:cw
+        self.assertIn("account_switch", recs[1]["events"])
+        self.assertFalse(any("stale_replica" in e for e in recs[1]["events"]))
+        self.assertFalse(any("rollback:cw" in e for e in recs[1]["events"]))
+        self.assertAlmostEqual(recs[1]["dgw"], 0.0, places=5)
+        # B tick 2 diffs strictly against B tick 1
+        self.assertAlmostEqual(recs[2]["dgw"], 0.5, places=5)
+        self.assertAlmostEqual(recs[2]["dg5"], 2.0, places=5)
+        # Switch back B -> A diffs strictly against A tick 1
+        self.assertIn("account_switch", recs[3]["events"])
+        self.assertAlmostEqual(recs[3]["dgw"], 0.5, places=5)
+        self.assertAlmostEqual(recs[3]["dg5"], 2.0, places=5)
+        self.assertAlmostEqual(recs[3]["dcw"], 0.0, places=5)
+
+        all_rows = self.agy_monitor.load_monitor_rows(self.paths.MONITOR_LOG)
+        tl_all = self.agy_monitor.clean_monitor_timeline(all_rows)
+        self.assertEqual(len(tl_all), 4)
+        tl_b = self.agy_monitor.clean_monitor_timeline(all_rows, account_id=aid_b)
+        self.assertEqual(len(tl_b), 2)
+        self.assertAlmostEqual(tl_b[-1]["gw"], 1.0, places=4)
+        tl_a = self.agy_monitor.clean_monitor_timeline(all_rows, account_id=aid_a)
+        self.assertEqual(len(tl_a), 2)
+        self.assertAlmostEqual(tl_a[-1]["gw"], 86.5, places=4)
+
+        # Also verify legacy untagged empty-resetsAt cw drop (1.86 -> 0.0) splits window cleanly
+        legacy_rows = [
+            {"ts": base_ts, "iso": "2026-12-19T12:00:00+08:00", "ok": True, "g5": 1.0, "gw": 87.0, "c5": 0.0, "cw": 1.86,
+             "resets": {"g5": "2026-12-19T09:00:00Z", "gw": "2026-12-19T22:00:00Z", "c5": "", "cw": "2026-12-25T10:00:00Z"}, "events": []},
+            {"ts": base_ts + 60, "iso": "2026-12-19T12:01:00+08:00", "ok": True, "g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0,
+             "resets": {"g5": "2026-12-19T09:56:00Z", "gw": "2026-12-26T04:56:00Z", "c5": "", "cw": ""}, "events": ["reset:g5", "reset:gw", "rollback:cw(-1.86%)"]},
+            {"ts": base_ts + 120, "iso": "2026-12-19T12:02:00+08:00", "ok": True, "g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0,
+             "resets": {"g5": "2026-12-19T09:57:00Z", "gw": "2026-12-26T04:57:00Z", "c5": "", "cw": ""}, "events": []},
+        ]
+        tl_leg = self.agy_monitor.clean_monitor_timeline(legacy_rows)
+        self.assertTrue(tl_leg[1]["window_resets"]["cw"])
+        self.assertAlmostEqual(tl_leg[1]["cw"], 0.0, places=5)
+
+    def test_multi_account_rate_calibration_and_preset_scoping(self):
+        aid_ultra = "acct_ultra0000001"
+        aid_pro = "acct_pro000000002"
+        now_dt = datetime.now().replace(microsecond=0)
+        t_u = now_dt - timedelta(hours=3)
+        t_p = now_dt - timedelta(minutes=20)
+
+        # Seed global legacy ultra_5x preset
+        self.agy_usage.set_rate_preset("ultra_5x")
+        self.assertEqual(
+            self.agy_usage.get_rate_preset(account_id=aid_ultra, plan="g1-ultra-tier", plan_name="Google AI Ultra"),
+            "ultra_5x",
+        )
+        # Pro MUST NOT inherit global ultra_5x preset
+        self.assertEqual(
+            self.agy_usage.get_rate_preset(account_id=aid_pro, plan="g1-pro-tier", plan_name="Google AI Pro"),
+            "none",
+        )
+        # Per-account override works independently
+        self.agy_usage.set_rate_preset("ultra_20x", account_id=aid_ultra)
+        self.assertEqual(
+            self.agy_usage.get_rate_preset(account_id=aid_ultra, plan="g1-ultra-tier", plan_name="Google AI Ultra"),
+            "ultra_20x",
+        )
+        self.assertEqual(
+            self.agy_usage.get_rate_preset(account_id=aid_pro, plan="g1-pro-tier", plan_name="Google AI Pro"),
+            "none",
+        )
+
+        # Ultra: 1M EqIn -> 0.50% weekly (4:1 -> 2.00% 5h)
+        # Pro:   1M EqIn -> 2.50% weekly (4:1 -> 10.00% 5h)
+        ledger = [
+            {
+                "ts": t_u.timestamp() + 30, "startTs": t_u.timestamp(),
+                "startIso": t_u.isoformat(), "endIso": (t_u + timedelta(seconds=30)).isoformat(),
+                "accountId": aid_ultra, "plan": "g1-ultra-tier", "model": "gemini-4-neon-xhigh",
+                "status": "ok", "invocations": 1, "conversationId": "u1", "conversationUuid": "u1-uuid",
+                "tokens": {"input": 200_000, "cacheRead": 0, "output": 0, "total": 200_000, "billedSteps": 1},
+                "pools": {
+                    "gemini_5h": {"start": 0.0, "end": 0.4, "delta": 0.4, "reset": False, "resetsAt": "2026-12-19T12:00:00Z"},
+                    "gemini_weekly": {"start": 10.0, "end": 10.1, "delta": 0.1, "reset": False, "resetsAt": "2026-12-26T12:00:00Z"},
+                },
+            },
+            {
+                "ts": t_p.timestamp() + 30, "startTs": t_p.timestamp(),
+                "startIso": t_p.isoformat(), "endIso": (t_p + timedelta(seconds=30)).isoformat(),
+                "accountId": aid_pro, "plan": "g1-pro-tier", "model": "gemini-4-neon-xhigh",
+                "status": "ok", "invocations": 1, "conversationId": "p1", "conversationUuid": "p1-uuid",
+                "tokens": {"input": 200_000, "cacheRead": 0, "output": 0, "total": 200_000, "billedSteps": 1},
+                "pools": {
+                    "gemini_5h": {"start": 0.0, "end": 2.0, "delta": 2.0, "reset": False, "resetsAt": "2026-12-19T14:00:00Z"},
+                    "gemini_weekly": {"start": 0.0, "end": 0.5, "delta": 0.5, "reset": False, "resetsAt": "2026-12-26T14:00:00Z"},
+                },
+            },
+        ]
+        mon = [
+            {"ts": t_p.timestamp() - 60, "iso": (t_p - timedelta(seconds=60)).isoformat(), "ok": True,
+             "accountId": aid_pro, "plan": "g1-pro-tier", "g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0, "dg5": 0.0, "dgw": 0.0, "idleSec": 10.0, "localActive": 1, "events": [],
+             "resets": {"g5": "2026-12-19T14:00:00Z", "gw": "2026-12-26T14:00:00Z", "c5": "", "cw": ""}},
+            {"ts": t_p.timestamp() + 60, "iso": (t_p + timedelta(seconds=60)).isoformat(), "ok": True,
+             "accountId": aid_pro, "plan": "g1-pro-tier", "g5": 2.0, "gw": 0.5, "c5": 0.0, "cw": 0.0, "dg5": 2.0, "dgw": 0.5, "idleSec": 10.0, "localActive": 1, "events": [],
+             "resets": {"g5": "2026-12-19T14:00:00Z", "gw": "2026-12-26T14:00:00Z", "c5": "", "cw": ""}},
+        ]
+        self._write_jsonl_rows(self.paths.LEDGER_PATH, ledger)
+        self._write_jsonl_rows(self.paths.MONITOR_LOG, mon)
+        self.dashboard_data._clear_caches()
+
+        snap_u = self.agy_usage.get_calibration_snapshot_cached(self.paths.MONITOR_LOG, self.paths.LEDGER_PATH, account_id=aid_ultra)
+        snap_p = self.agy_usage.get_calibration_snapshot_cached(self.paths.MONITOR_LOG, self.paths.LEDGER_PATH, account_id=aid_pro)
+        self.assertAlmostEqual(snap_u["weeklyRates"]["gemini-4-neon-xhigh"], 0.5, places=3)
+        self.assertAlmostEqual(snap_p["weeklyRates"]["gemini-4-neon-xhigh"], 2.5, places=3)
+
+        # Ensure Rule B does not falsely strip real Pro spend when Pro rate is used
+        corr_p, meta_p = self.agy_usage.apply_local_token_correction(
+            snap_p["baseClean"], snap_p["ledgerRows"], snap_p["weeklyRates"], five_h_to_weekly=0.25, rate_preset="none"
+        )
+        self.assertAlmostEqual(corr_p[-1]["gw"], 0.5, places=4)
+        self.assertAlmostEqual(meta_p["pendingPreReservationGw"], 0.0, places=4)
+
+    def _write_jsonl_rows(self, path, rows):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    def test_hook_mid_turn_account_switch_and_transcript_sync_attribution(self):
+        from datetime import timezone
+        import hook as hook_mod
+
+        aid_a = "acct_switchaaaaaa"
+        aid_b = "acct_switchbbbbbb"
+        conv_uuid = "11111111-2222-3333-4444-555555555555"
+        tr_dir = os.path.join(self.paths.BRAIN_DIR, conv_uuid, ".system_generated", "logs")
+        os.makedirs(tr_dir, exist_ok=True)
+        tp = os.path.join(tr_dir, "transcript.jsonl")
+        now_ep = time.time() - 300.0
+        at_iso = datetime.fromtimestamp(now_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._write_jsonl_rows(
+            tp,
+            [
+                {"step_index": 1, "created_at": at_iso, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100},
+            ],
+        )
+
+        snap_start = {
+            "source": "ls_rpc", "billingMode": "subscription", "plan": "g1-ultra-tier", "planName": "Google AI Ultra",
+            "accountId": aid_a, "accountLabel": "aa***a@ex.com",
+            "pools": {"gemini_weekly": {"usedPercent": 80.0, "resetsAt": "2026-12-26T00:00:00Z"}},
+        }
+        snap_end = {
+            "source": "ls_rpc", "billingMode": "subscription", "plan": "g1-pro-tier", "planName": "Google AI Pro",
+            "accountId": aid_b, "accountLabel": "bb***b@ex.com",
+            "pools": {"gemini_weekly": {"usedPercent": 1.0, "resetsAt": "2026-12-26T04:00:00Z"}},
+        }
+        with mock.patch.object(hook_mod, "fetch_antigravity_quota", return_value=snap_start):
+            hook_mod.handle_pre_invocation({"conversationId": conv_uuid, "modelName": "gemini-4-neon-xhigh", "transcriptPath": tp})
+        with mock.patch.object(hook_mod, "fetch_antigravity_quota", return_value=snap_end), mock.patch.object(time, "sleep"):
+            hook_mod.handle_stop({"conversationId": conv_uuid, "modelName": "gemini-4-neon-xhigh", "transcriptPath": tp})
+
+        entries = self.agy_usage.load_entries(self.paths.LEDGER_PATH)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], "account_switch")
+        self.assertEqual(entries[0]["pools"], {})
+        self.assertEqual(entries[0]["accountId"], aid_b)
+        self.assertEqual(entries[0]["startAccountId"], aid_a)
+        self.assertTrue(entries[0]["accountSwitched"])
+
+        # Transcript sync uses monitor time anchors: historical step before tagged anchors stays legacy
+        old_conv = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        old_dir = os.path.join(self.paths.BRAIN_DIR, old_conv, ".system_generated", "logs")
+        os.makedirs(old_dir, exist_ok=True)
+        old_ts = now_ep - 86400.0
+        old_iso = datetime.fromtimestamp(old_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_tp = os.path.join(old_dir, "transcript.jsonl")
+        self._write_jsonl_rows(
+            old_tp,
+            [{"step_index": 1, "created_at": old_iso, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-high", "input_tokens": 5000, "cache_read_tokens": 0, "output_tokens": 200}],
+        )
+        os.utime(old_tp, (old_ts, old_ts))
+        self.agy_usage.sync_untracked_transcripts(
+            ledger_path=self.paths.LEDGER_PATH, brain_dir=self.paths.BRAIN_DIR, active_dir=self.paths.ACTIVE_DIR, min_age_sec=10.0
+        )
+        synced = [r for r in self.agy_usage.load_entries(self.paths.LEDGER_PATH) if r["conversationUuid"] == old_conv]
+        self.assertEqual(len(synced), 1)
+        # Pre-switch historical turn must NOT be assigned to aid_b
+        self.assertNotIn("accountId", synced[0])
+
+    def test_dashboard_sessions_and_cli_multi_account_switching(self):
+        from datetime import timezone
+
+        aid_pro = "acct_prolive00001"
+        aid_empty = "acct_empty0000002"
+        now_dt = datetime.now().replace(microsecond=0)
+        leg_dt = now_dt - timedelta(hours=5)
+        pro_dt = now_dt - timedelta(minutes=15)
+
+        self.common.record_account_seen(aid_pro, "pr***o@ex.com", "g1-pro-tier", "Google AI Pro", "subscription", path=self.paths.ACCOUNTS_PATH)
+        self.common.record_account_seen(aid_empty, "em***y@ex.com", "g1-free-tier", "Free", "subscription", path=self.paths.ACCOUNTS_PATH)
+
+        # Untagged legacy row (Ultra) + tagged Pro row
+        conv_leg = "22222222-0000-0000-0000-000000000001"
+        conv_pro = "33333333-0000-0000-0000-000000000002"
+        for cid, dt_obj, mod in ((conv_leg, leg_dt, "gemini-4-neon-xhigh"), (conv_pro, pro_dt, "gemini-4-neon-xhigh")):
+            d = os.path.join(self.paths.BRAIN_DIR, cid, ".system_generated", "logs")
+            os.makedirs(d, exist_ok=True)
+            self._write_jsonl_rows(
+                os.path.join(d, "transcript.jsonl"),
+                [{"step_index": 1, "created_at": dt_obj.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "type": "PLANNER_RESPONSE", "model": mod, "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0}],
+            )
+
+        self._write_jsonl_rows(
+            self.paths.LEDGER_PATH,
+            [
+                {
+                    "ts": leg_dt.timestamp() + 10, "startTs": leg_dt.timestamp(),
+                    "startIso": leg_dt.isoformat(), "endIso": (leg_dt + timedelta(seconds=10)).isoformat(),
+                    "model": "gemini-4-neon-xhigh", "status": "ok", "invocations": 1,
+                    "conversationId": conv_leg[:8], "conversationUuid": conv_leg,
+                    "tokens": {"input": 100_000, "cacheRead": 0, "output": 0, "total": 100_000, "billedSteps": 1},
+                    "tokenSteps": [{"step": 1, "at": leg_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "in": 100_000, "cache": 0, "out": 0, "model": "gemini-4-neon-xhigh"}],
+                    "pools": {"gemini_5h": {"start": 0.0, "end": 0.2, "delta": 0.2, "reset": False, "resetsAt": ""},
+                              "gemini_weekly": {"start": 80.0, "end": 80.05, "delta": 0.05, "reset": False, "resetsAt": ""}},
+                },
+                {
+                    "ts": pro_dt.timestamp() + 10, "startTs": pro_dt.timestamp(),
+                    "startIso": pro_dt.isoformat(), "endIso": (pro_dt + timedelta(seconds=10)).isoformat(),
+                    "accountId": aid_pro, "plan": "g1-pro-tier",
+                    "model": "gemini-4-neon-xhigh", "status": "ok", "invocations": 1,
+                    "conversationId": conv_pro[:8], "conversationUuid": conv_pro,
+                    "tokens": {"input": 100_000, "cacheRead": 0, "output": 0, "total": 100_000, "billedSteps": 1},
+                    "tokenSteps": [{"step": 1, "at": pro_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "in": 100_000, "cache": 0, "out": 0, "model": "gemini-4-neon-xhigh"}],
+                    "pools": {"gemini_5h": {"start": 0.0, "end": 1.0, "delta": 1.0, "reset": False, "resetsAt": ""},
+                              "gemini_weekly": {"start": 0.0, "end": 0.25, "delta": 0.25, "reset": False, "resetsAt": ""}},
+                },
+            ],
+        )
+        self._write_jsonl_rows(
+            self.paths.MONITOR_LOG,
+            [
+                {"ts": leg_dt.timestamp(), "iso": leg_dt.isoformat(), "ok": True, "g5": 0.2, "gw": 80.05, "c5": 0.0, "cw": 1.86,
+                 "resets": {"g5": "", "gw": "", "c5": "", "cw": ""}, "events": []},
+                {"ts": pro_dt.timestamp(), "iso": pro_dt.isoformat(), "ok": True, "accountId": aid_pro, "plan": "g1-pro-tier",
+                 "g5": 1.0, "gw": 0.25, "c5": 0.0, "cw": 0.0, "resets": {"g5": "", "gw": "", "c5": "", "cw": ""}, "events": []},
+            ],
+        )
+        live_pro = {
+            "source": "ls_rpc", "billingMode": "subscription", "plan": "g1-pro-tier", "planName": "Google AI Pro",
+            "accountId": aid_pro, "accountLabel": "pr***o@ex.com",
+            "pools": {"gemini_weekly": {"bucketId": "gemini-weekly", "family": "gemini", "cadence": "weekly", "usedPercent": 0.5, "remainingPercent": 99.5, "resetsAt": "2026-12-26T04:00:00Z"}},
+            "poolOrder": ["gemini_weekly"],
+        }
+        self.dashboard_data._clear_caches()
+
+        with mock.patch.object(self.dashboard_data, "fetch_quota_best", return_value=(live_pro, 5)):
+            p_auto = self.dashboard_data.build_dashboard_payload(window="24h", live=True)
+            p_leg = self.dashboard_data.build_dashboard_payload(window="24h", live=True, account_id="legacy")
+            p_empty = self.dashboard_data.build_dashboard_payload(window="24h", live=True, account_id=aid_empty)
+
+        self.assertEqual(p_auto["account"]["selectedId"], aid_pro)
+        self.assertTrue(p_auto["account"]["isViewingActive"])
+        self.assertAlmostEqual(p_auto["live"]["pools"]["gemini_weekly"]["used"], 0.5, places=3)
+        self.assertEqual(len(p_auto["account"]["accounts"]), 3)
+
+        # Historical legacy view MUST NOT display Pro's live 0.5% pool; must show legacy's 80.05%
+        self.assertEqual(p_leg["account"]["selectedId"], "legacy")
+        self.assertFalse(p_leg["account"]["isViewingActive"])
+        self.assertEqual(p_leg["live"]["source"], "historical_account")
+        self.assertAlmostEqual(p_leg["live"]["pools"]["gemini_weekly"]["used"], 80.05, places=2)
+
+        # Empty brand-new account view shows empty pools cleanly without crashing
+        self.assertEqual(p_empty["account"]["selectedId"], aid_empty)
+        self.assertFalse(p_empty["account"]["isViewingActive"])
+        self.assertEqual(p_empty["live"]["pools"], {})
+        self.assertEqual(p_empty["models"], [])
+
+        # Session telemetry isolates steps and rates strictly per account
+        ov_pro = self.session_telemetry.build_sessions_overview(window="24h", account_id=aid_pro)
+        ov_leg = self.session_telemetry.build_sessions_overview(window="24h", account_id="legacy")
+        self.assertEqual(ov_pro["accountId"], aid_pro)
+        self.assertAlmostEqual(ov_pro["summary"]["gemWeeklyPct"], 0.25, places=3)
+        self.assertEqual(ov_leg["accountId"], "legacy")
+        self.assertAlmostEqual(ov_leg["summary"]["gemWeeklyPct"], 0.05, places=3)
+
+        # CLI --accounts and --account legacy run cleanly
+        buf = io.StringIO()
+        with mock.patch.object(self.agy_usage, "fetch_quota_best", return_value=(live_pro, 5)), mock.patch.object(
+            sys, "argv", ["agy-usage", "--accounts"]
+        ), redirect_stdout(buf):
+            self.agy_usage.main()
+        out_accts = buf.getvalue()
+        self.assertIn(aid_pro, out_accts)
+        self.assertIn("legacy", out_accts)
+
+        buf2 = io.StringIO()
+        with mock.patch.object(sys, "argv", ["agy-usage", "--account", "legacy"]), redirect_stdout(buf2):
+            self.agy_usage.main()
+        out_leg = buf2.getvalue()
+        self.assertIn("80.0500%", out_leg)
+
+    def test_resolve_model_rate_three_part_and_tiered_sibling_matching(self):
+        rates = {
+            "gemini-helium-xhigh": 1.25,
+            "gemini-3.8-flash-tiered": 0.125,
+            "claude-opus-5-5-high": 19.0,
+            "gemini-4-hydrogen-high": 0.25,
+        }
+        # 3-part name strips trailing effort tier to match sibling
+        self.assertEqual(
+            self.agy_usage.resolve_model_rate("gemini-helium-high", rates),
+            (1.25, True, "gemini-helium-xhigh"),
+        )
+        self.assertEqual(
+            self.agy_usage.resolve_model_rate("gemini-helium-low", rates),
+            (1.25, True, "gemini-helium-xhigh"),
+        )
+        # Unrelated versions / families must NOT cross-match
+        self.assertEqual(
+            self.agy_usage.resolve_model_rate("gemini-3.5-flash-lite", rates),
+            (None, False, ""),
+        )
+        self.assertEqual(
+            self.agy_usage.resolve_model_rate("claude-sonnet-5-5-high", rates),
+            (None, False, ""),
+        )
+        # Tiered variant falls back to base family when no tiered sibling exists
+        self.assertEqual(
+            self.agy_usage.resolve_model_rate("gemini-4-hydrogen-tiered-high", rates),
+            (0.25, True, "gemini-4-hydrogen-high"),
+        )
+
+    def test_pass2_prereservation_fallback_and_clean_precedence(self):
+        t0 = 1797656300.0
+        solo_neon = {
+            "ts": t0 + 30.0, "startTs": t0, "model": "gemini-4-neon-xhigh", "status": "ok",
+            "tokens": {"input": 200000, "cacheRead": 0, "output": 0, "billedSteps": 1, "searchWebCalls": 0, "errorSteps": 0},
+            "tokenSteps": [{"step": 1, "model": "gemini-4-neon-xhigh", "in": 200000, "cache": 0, "out": 0}],
+            "pools": {
+                "gemini_5h": {"start": 0.0, "end": 2.0, "delta": 2.0, "reset": False, "resetsAt": "r1"},
+                "gemini_weekly": {"start": 0.0, "end": 0.50, "delta": 0.50, "reset": False, "resetsAt": "w1"},
+            },
+        }
+        mixed_preres = {
+            "ts": t0 + 200.0, "startTs": t0 + 100.0, "model": "gemini-helium-high", "status": "ok",
+            "preReservationSuspected": True,
+            "tokens": {"input": 600000, "cacheRead": 0, "output": 0, "billedSteps": 2, "searchWebCalls": 0, "errorSteps": 0},
+            "tokenSteps": [
+                {"step": 2, "model": "gemini-4-neon-xhigh", "in": 200000, "cache": 0, "out": 0},
+                {"step": 3, "model": "gemini-helium-high", "in": 400000, "cache": 0, "out": 0},
+            ],
+            "pools": {
+                # d5/4 = 1.00; dw = 1.6875 -> excess = 0.6875 (pre-reservation)
+                "gemini_5h": {"start": 2.0, "end": 6.0, "delta": 4.0, "reset": False, "resetsAt": "r1"},
+                "gemini_weekly": {"start": 0.50, "end": 2.1875, "delta": 1.6875, "reset": False, "resetsAt": "w1"},
+            },
+        }
+        rows_fb = [solo_neon, mixed_preres]
+        self.agy_usage.annotate_pool_anomalies(rows_fb)
+        ov, cl = self.agy_usage.build_overlap_clusters(rows_fb)
+        rates_fb, _ = self.agy_usage.calibrate_weekly_model_rates(rows_fb, ov, cl)
+        self.assertAlmostEqual(rates_fb["gemini-4-neon-xhigh"], 2.50, places=4)
+        self.assertAlmostEqual(rates_fb["gemini-helium-high"], 1.25, places=4)
+
+        # Clean Pass-2 mixed turn must supersede the pre-reservation fallback
+        mixed_clean = {
+            "ts": t0 + 400.0, "startTs": t0 + 300.0, "model": "gemini-helium-high", "status": "ok",
+            "tokens": {"input": 600000, "cacheRead": 0, "output": 0, "billedSteps": 2, "searchWebCalls": 0, "errorSteps": 0},
+            "tokenSteps": [
+                {"step": 4, "model": "gemini-4-neon-xhigh", "in": 200000, "cache": 0, "out": 0},
+                {"step": 5, "model": "gemini-helium-high", "in": 400000, "cache": 0, "out": 0},
+            ],
+            "pools": {
+                # d5 = 4.4 -> 1.10w; known neon = 0.50 -> helium = 0.60 / 0.40 = 1.50
+                "gemini_5h": {"start": 6.0, "end": 10.4, "delta": 4.4, "reset": False, "resetsAt": "r1"},
+                "gemini_weekly": {"start": 2.1875, "end": 3.2875, "delta": 1.10, "reset": False, "resetsAt": "w1"},
+            },
+        }
+        rows_both = [dict(solo_neon), dict(mixed_preres), mixed_clean]
+        self.agy_usage.annotate_pool_anomalies(rows_both)
+        ov2, cl2 = self.agy_usage.build_overlap_clusters(rows_both)
+        rates_both, _ = self.agy_usage.calibrate_weekly_model_rates(rows_both, ov2, cl2)
+        self.assertAlmostEqual(rates_both["gemini-helium-high"], 1.50, places=4)
+
+    def test_rule_b_straddling_turn_counts_only_post_tpre_steps(self):
+        t0 = 1797657400.0
+        # t_pre = t0 + 60.0 (gw_before = 4.0, g5 = 16.0, inv = 0.0)
+        # At t0 + 120.0, a +1.0 pre-res opens on gw: g5 = 16.8, gw = 5.2 (raw_d5 = 0.8 -> 0.2w, raw_dw = 1.2 -> excess 1.0)
+        # At t0 + 240.0, turn finishes after 0.5w more real work: g5 = 18.8, gw = 5.7 (still carries +1.0 pre-res)
+        mon = [
+            {"ts": t0, "iso": datetime.fromtimestamp(t0, timezone.utc).isoformat(), "ok": True,
+             "g5": 16.0, "gw": 4.0, "c5": 0.0, "cw": 0.0, "localActive": 1, "idleSec": 0.0,
+             "resets": {"g5": "2026-12-19T09:58:55Z", "gw": "2026-12-26T04:58:55Z", "c5": "", "cw": ""}, "events": []},
+            {"ts": t0 + 60.0, "iso": datetime.fromtimestamp(t0 + 60.0, timezone.utc).isoformat(), "ok": True,
+             "g5": 16.0, "gw": 4.0, "c5": 0.0, "cw": 0.0, "localActive": 1, "idleSec": 0.0,
+             "resets": {"g5": "2026-12-19T09:58:55Z", "gw": "2026-12-26T04:58:55Z", "c5": "", "cw": ""}, "events": []},
+            {"ts": t0 + 120.0, "iso": datetime.fromtimestamp(t0 + 120.0, timezone.utc).isoformat(), "ok": True,
+             "g5": 16.8, "gw": 5.2, "c5": 0.0, "cw": 0.0, "localActive": 1, "idleSec": 0.0,
+             "resets": {"g5": "2026-12-19T09:58:55Z", "gw": "2026-12-26T04:58:55Z", "c5": "", "cw": ""}, "events": []},
+            {"ts": t0 + 240.0, "iso": datetime.fromtimestamp(t0 + 240.0, timezone.utc).isoformat(), "ok": True,
+             "g5": 18.8, "gw": 5.7, "c5": 0.0, "cw": 0.0, "localActive": 0, "idleSec": 30.0,
+             "resets": {"g5": "2026-12-19T09:58:55Z", "gw": "2026-12-26T04:58:55Z", "c5": "", "cw": ""}, "events": []},
+        ]
+        clean = self.agy_monitor.clean_monitor_timeline(mon, five_h_to_weekly=0.25)
+        # Straddling turn: 1.0M eqIn BEFORE t_pre (2.5w already in gw_before) + 0.2M eqIn AFTER t_pre (0.5w)
+        straddle_turn = {
+            "ts": t0 + 210.0,
+            "startTs": t0 - 600.0,
+            "model": "gemini-4-neon-xhigh",
+            "status": "ok",
+            "tokens": {"input": 1200000, "cacheRead": 0, "output": 0, "billedSteps": 2},
+            "tokenSteps": [
+                {"step": 1, "at": datetime.fromtimestamp(t0 - 300.0, timezone.utc).isoformat().replace("+00:00", "Z"),
+                 "model": "gemini-4-neon-xhigh", "in": 1000000, "cache": 0, "out": 0},
+                {"step": 2, "at": datetime.fromtimestamp(t0 + 180.0, timezone.utc).isoformat().replace("+00:00", "Z"),
+                 "model": "gemini-4-neon-xhigh", "in": 200000, "cache": 0, "out": 0},
+            ],
+        }
+        corr, meta = self.agy_usage.apply_local_token_correction(
+            clean, [straddle_turn], {"gemini-4-neon-xhigh": 2.50}, five_h_to_weekly=0.25
+        )
+        # Without the fix, local_since = 3.0w -> tail stays unstripped at 5.7 (pending = 0.0).
+        # With the fix, local_since = 0.5w -> tail stripped to 4.7 (pending = 1.0).
+        self.assertAlmostEqual(corr[-1]["gw"], 4.7, places=3)
+        self.assertAlmostEqual(meta["pendingPreReservationGw"], 1.0, places=3)
+
+    def test_session_telemetry_step_model_map_prices_checkpoint_steps(self):
+        now_dt = datetime.now(timezone.utc)
+        conv_uuid = "cccc1111-2222-3333-4444-555566667777"
+        logs_dir = os.path.join(self.paths.BRAIN_DIR, conv_uuid, ".system_generated", "logs")
+        os.makedirs(logs_dir, exist_ok=True)
+        with open(os.path.join(logs_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+            # Preceding step uses an uncalibrated neighbor model; cache will backfill it onto step 10
+            f.write(json.dumps({
+                "step_index": 9, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": (now_dt - timedelta(seconds=30)).isoformat().replace("+00:00", "Z"),
+                "model": "gemini-4-uncalibrated-old", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 0,
+            }) + "\n")
+            f.write(json.dumps({
+                "step_index": 10, "type": "CHECKPOINT", "status": "DONE",
+                "created_at": now_dt.isoformat().replace("+00:00", "Z"),
+                "model": None, "input_tokens": 200000, "cache_read_tokens": 0, "output_tokens": 0,
+            }) + "\n")
+        led_rows = [
+            {
+                "ts": now_dt.timestamp(), "startTs": now_dt.timestamp() - 20.0,
+                "startIso": now_dt.isoformat(), "endIso": now_dt.isoformat(),
+                "conversationId": "cccc1111", "conversationUuid": conv_uuid,
+                "workspace": "TestProj", "model": "gemini-4-neon-xhigh", "status": "ok",
+                "tokens": {"input": 200000, "cacheRead": 0, "output": 0, "billedSteps": 1, "searchWebCalls": 0, "errorSteps": 0},
+                "tokenSteps": [{"step": 10, "at": now_dt.isoformat().replace("+00:00", "Z"), "type": "CHECKPOINT", "in": 200000, "cache": 0, "out": 0}],
+                "pools": {
+                    "gemini_5h": {"start": 0.0, "end": 2.0, "delta": 2.0, "reset": False, "resetsAt": "r1"},
+                    "gemini_weekly": {"start": 0.0, "end": 0.5, "delta": 0.5, "reset": False, "resetsAt": "w1"},
+                },
+            }
+        ]
+        self._write_jsonl_rows(self.paths.LEDGER_PATH, led_rows)
+        self.agy_usage.clear_shared_runtime_caches()
+        self.session_telemetry.clear_caches()
+        ov = self.session_telemetry.build_sessions_overview(window="24h")
+        # Step 9 (1000 tok) stays uncalibrated; step 10 CHECKPOINT (200000 tok) MUST be overridden by ledger stepModelMap
+        self.assertEqual(ov["summary"]["uncalibratedTok"], 1000)
+        self.assertAlmostEqual(ov["summary"]["gemWeeklyPct"], 0.5, places=3)
+
+    def test_legacy_history_auto_claim_safety_and_manual_rebind(self):
+        now_dt = datetime.now(timezone.utc)
+        leg_dt = now_dt - timedelta(hours=3)
+        pro_dt = now_dt - timedelta(hours=1)
+        ult_dt = now_dt - timedelta(minutes=2)
+        wk_ult_rst = (now_dt + timedelta(hours=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        wk_pro_rst = (now_dt + timedelta(days=6, hours=22)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        aid_pro = "acct_pro_222222"
+        aid_ult = "acct_ult_111111"
+
+        self._write_jsonl_rows(
+            self.paths.MONITOR_LOG,
+            [
+                {
+                    "ts": leg_dt.timestamp(), "iso": leg_dt.isoformat(), "ok": True,
+                    "g5": 1.0, "gw": 87.15, "c5": 0.0, "cw": 1.86,
+                    "resets": {"g5": "", "gw": wk_ult_rst, "c5": "", "cw": ""}, "events": [],
+                },
+                {
+                    "ts": pro_dt.timestamp(), "iso": pro_dt.isoformat(), "ok": True,
+                    "accountId": aid_pro, "plan": "g1-pro-tier",
+                    "g5": 2.0, "gw": 0.50, "c5": 0.0, "cw": 0.0,
+                    "resets": {"g5": "", "gw": wk_pro_rst, "c5": "", "cw": ""}, "events": ["account_switch"],
+                },
+                {
+                    "ts": ult_dt.timestamp(), "iso": ult_dt.isoformat(), "ok": True,
+                    "accountId": aid_ult, "plan": "g1-ultra-lite-tier",
+                    "g5": 1.0, "gw": 87.15, "c5": 0.0, "cw": 1.86,
+                    "resets": {"g5": "", "gw": wk_ult_rst, "c5": "", "cw": ""}, "events": ["account_switch"],
+                },
+            ],
+        )
+        self._write_jsonl_rows(
+            self.paths.LEDGER_PATH,
+            [
+                {
+                    "ts": leg_dt.timestamp(), "startTs": leg_dt.timestamp() - 30.0,
+                    "startIso": leg_dt.isoformat(), "endIso": leg_dt.isoformat(),
+                    "conversationId": "leg00001", "conversationUuid": "leg00001-0000-0000-0000-000000000001",
+                    "workspace": "LegacyProj", "model": "gemini-4-neon-high", "plan": "Google AI Ultra", "status": "ok",
+                    "tokens": {"input": 200000, "cacheRead": 0, "output": 0, "billedSteps": 1, "searchWebCalls": 0, "errorSteps": 0},
+                    "pools": {
+                        "gemini_5h": {"start": 0.6, "end": 1.0, "delta": 0.4, "reset": False, "resetsAt": ""},
+                        "gemini_weekly": {"start": 87.05, "end": 87.15, "delta": 0.10, "reset": False, "resetsAt": wk_ult_rst},
+                    },
+                },
+                {
+                    "ts": pro_dt.timestamp(), "startTs": pro_dt.timestamp() - 30.0,
+                    "startIso": pro_dt.isoformat(), "endIso": pro_dt.isoformat(),
+                    "conversationId": "pro00001", "conversationUuid": "pro00001-0000-0000-0000-000000000001",
+                    "workspace": "ProProj", "model": "gemini-4-neon-high", "plan": "g1-pro-tier", "planName": "Google AI Pro", "status": "ok",
+                    "accountId": aid_pro,
+                    "tokens": {"input": 200000, "cacheRead": 0, "output": 0, "billedSteps": 1, "searchWebCalls": 0, "errorSteps": 0},
+                    "pools": {
+                        "gemini_5h": {"start": 0.0, "end": 2.0, "delta": 2.0, "reset": False, "resetsAt": ""},
+                        "gemini_weekly": {"start": 0.0, "end": 0.50, "delta": 0.50, "reset": False, "resetsAt": wk_pro_rst},
+                    },
+                },
+            ],
+        )
+        self.common.record_account_seen(aid_pro, "pr***o@ex.com", "g1-pro-tier", "Google AI Pro", "subscription", path=self.paths.ACCOUNTS_PATH)
+        self.common.record_account_seen(aid_ult, "ul***t@ex.com", "g1-ultra-lite-tier", "Google AI Ultra", "subscription", path=self.paths.ACCOUNTS_PATH)
+
+        # 1. Pro account MUST NOT auto-claim Ultra legacy history
+        live_pro = {
+            "source": "ls_rpc", "billingMode": "subscription", "plan": "g1-pro-tier", "planName": "Google AI Pro",
+            "accountId": aid_pro, "accountLabel": "pr***o@ex.com",
+            "pools": {"gemini_weekly": {"usedPercent": 0.50, "remainingPercent": 99.50, "resetsAt": wk_pro_rst}},
+            "poolOrder": ["gemini_weekly"],
+        }
+        claimed_pro = self.common.maybe_auto_claim_legacy_account(
+            aid_pro, live_pro["pools"], plan="g1-pro-tier", plan_name="Google AI Pro",
+            monitor_log=self.paths.MONITOR_LOG, ledger_path=self.paths.LEDGER_PATH, accounts_path=self.paths.ACCOUNTS_PATH,
+        )
+        self.assertEqual(claimed_pro, "")
+        self.assertEqual(self.common.get_legacy_account_alias(path=self.paths.ACCOUNTS_PATH), "")
+
+        # 2. Ultra account with matching resetsAt + monotonic usedPercent MUST auto-claim legacy
+        live_ult = {
+            "source": "ls_rpc", "billingMode": "subscription", "plan": "g1-ultra-lite-tier", "planName": "Google AI Ultra",
+            "accountId": aid_ult, "accountLabel": "ul***t@ex.com",
+            "pools": {"gemini_weekly": {"usedPercent": 87.25, "remainingPercent": 12.75, "resetsAt": wk_ult_rst}},
+            "poolOrder": ["gemini_weekly"],
+        }
+        self.dashboard_data._clear_caches()
+        with mock.patch.object(self.dashboard_data, "fetch_quota_best", return_value=(live_ult, 5)):
+            p_ult = self.dashboard_data.build_dashboard_payload(window="24h", live=True)
+            p_pro_hist = self.dashboard_data.build_dashboard_payload(window="24h", live=True, account_id=aid_pro)
+
+        self.assertEqual(p_ult["account"]["legacyAccountId"], aid_ult)
+        self.assertFalse(p_ult["account"]["hasUnclaimedLegacy"])
+        self.assertEqual(len(p_ult["account"]["accounts"]), 2)
+        # Historical Ultra rate (0.50%/1M) is immediately restored under aid_ult!
+        m_ult = {m["model"]: m["rateWeekly"] for m in p_ult["models"]}
+        self.assertAlmostEqual(m_ult["gemini-4-neon-high"], 0.50, places=3)
+        # Historical Pro view stays isolated at 2.50%/1M and carries its own last refresh timestamp
+        m_pro = {m["model"]: m["rateWeekly"] for m in p_pro_hist["models"]}
+        self.assertAlmostEqual(m_pro["gemini-4-neon-high"], 2.50, places=3)
+        self.assertFalse(p_pro_hist["account"]["isViewingActive"])
+        self.assertEqual(p_pro_hist["live"]["updatedAt"], pro_dt.isoformat())
+
+        # 3. Unclaim restores standalone legacy and prevents auto-claim from re-binding automatically
+        res_un = self.dashboard_data.perform_action("unclaim_legacy", {})
+        self.assertTrue(res_un["ok"])
+        with mock.patch.object(self.dashboard_data, "fetch_quota_best", return_value=(live_ult, 5)):
+            p_ult_un = self.dashboard_data.build_dashboard_payload(window="24h", live=True)
+        self.assertEqual(p_ult_un["account"]["legacyAccountId"], "")
+        self.assertTrue(p_ult_un["account"]["hasUnclaimedLegacy"])
+        self.assertEqual(len(p_ult_un["account"]["accounts"]), 3)
+
+        # 4. Manual claim_legacy re-binds cleanly
+        res_cl = self.dashboard_data.perform_action("claim_legacy", {"accountId": aid_ult})
+        self.assertTrue(res_cl["ok"])
+        self.assertEqual(res_cl["legacyAccountId"], aid_ult)
+        self.assertEqual(self.common.get_legacy_account_alias(path=self.paths.ACCOUNTS_PATH), aid_ult)
+
+    def test_incremental_jsonl_cache_append_and_rewrite_fallback(self):
+        t0 = datetime.now(timezone.utc) - timedelta(minutes=10)
+        resets = {"g5": (t0 + timedelta(hours=4)).isoformat(), "gw": (t0 + timedelta(days=5)).isoformat(), "c5": "", "cw": ""}
+        r1 = {
+            "ts": t0.timestamp(), "iso": t0.isoformat(), "ok": True, "accountId": "acct_inc_1",
+            "g5": 4.0, "gw": 1.0, "c5": 0.0, "cw": 0.0, "dg5": 0.0, "dgw": 0.0, "dc5": 0.0, "dcw": 0.0,
+            "events": [], "resets": resets,
+        }
+        self._write_jsonl_rows(self.paths.MONITOR_LOG, [r1])
+        self._write_jsonl_rows(self.paths.LEDGER_PATH, [{"ts": t0.timestamp(), "conversationId": "c1", "model": "gemini-4-neon-high", "status": "ok"}])
+        self.agy_usage.clear_shared_runtime_caches()
+
+        mon_1 = self.agy_usage.load_monitor_rows_cached(self.paths.MONITOR_LOG)
+        led_1 = self.agy_usage.load_raw_ledger_cached(self.paths.LEDGER_PATH)
+        self.assertEqual(len(mon_1), 1)
+        self.assertEqual(len(led_1), 1)
+
+        # Append one valid row + one invalid all-zero ok row in-place
+        r2_invalid = {"ts": (t0 + timedelta(minutes=1)).timestamp(), "iso": (t0 + timedelta(minutes=1)).isoformat(), "ok": True, "g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0, "resets": {"g5": "", "gw": "", "c5": "", "cw": ""}}
+        r3_valid = dict(r1, ts=(t0 + timedelta(minutes=2)).timestamp(), iso=(t0 + timedelta(minutes=2)).isoformat(), g5=6.0, gw=1.5, dg5=2.0, dgw=0.5)
+        with open(self.paths.MONITOR_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(r2_invalid) + "\n")
+            f.write(json.dumps(r3_valid) + "\n")
+        with open(self.paths.LEDGER_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": (t0 + timedelta(minutes=2)).timestamp(), "conversationId": "c2", "model": "gemini-4-neon-high", "status": "ok"}) + "\n")
+
+        mon_2 = self.agy_usage.load_monitor_rows_cached(self.paths.MONITOR_LOG)
+        led_2 = self.agy_usage.load_raw_ledger_cached(self.paths.LEDGER_PATH)
+        self.assertEqual(len(mon_1), 1)  # previous snapshot list not mutated
+        self.assertEqual(len(mon_2), 2)  # invalid row filtered out, valid row appended
+        self.assertAlmostEqual(mon_2[-1]["gw"], 1.5, places=4)
+        self.assertEqual(len(led_1), 1)
+        self.assertEqual(len(led_2), 2)
+        self.assertEqual(led_2[-1]["conversationId"], "c2")
+
+        # Rewrite/truncate file -> must fall back cleanly to full reload
+        r_new = dict(r1, g5=12.0, gw=3.0)
+        self._write_jsonl_rows(self.paths.MONITOR_LOG, [r_new])
+        mon_3 = self.agy_usage.load_monitor_rows_cached(self.paths.MONITOR_LOG)
+        self.assertEqual(len(mon_3), 1)
+        self.assertAlmostEqual(mon_3[0]["gw"], 3.0, places=4)
+
+    def test_fast_overview_cold_warm_and_non_pollution(self):
+        now_dt = datetime.now(timezone.utc)
+        t_hist = now_dt - timedelta(hours=2)
+        t_live = now_dt - timedelta(minutes=2)
+        rst_a = (now_dt + timedelta(days=4)).isoformat()
+        rst_b = (now_dt + timedelta(days=5)).isoformat()
+
+        aid_a = "acct_fast_live_a"
+        aid_b = "acct_fast_hist_b"
+        self.common.record_account_seen(aid_b, "hi***b@ex.com", "g1-pro-tier", "Google AI Pro", "subscription", now_ts=t_hist.timestamp(), path=self.paths.ACCOUNTS_PATH)
+        self.common.record_account_seen(aid_a, "li***a@ex.com", "g1-ultra-lite-tier", "Google AI Ultra", "subscription", now_ts=t_live.timestamp(), path=self.paths.ACCOUNTS_PATH)
+
+        self._write_jsonl_rows(
+            self.paths.MONITOR_LOG,
+            [
+                {
+                    "ts": t_hist.timestamp(), "iso": t_hist.isoformat(), "ok": True, "accountId": aid_b, "plan": "g1-pro-tier",
+                    "g5": 8.0, "gw": 2.0, "c5": 0.0, "cw": 0.0, "dg5": 0.0, "dgw": 0.0, "dc5": 0.0, "dcw": 0.0,
+                    "events": [], "resets": {"g5": rst_b, "gw": rst_b, "c5": "", "cw": ""},
+                },
+                {
+                    "ts": t_live.timestamp(), "iso": t_live.isoformat(), "ok": True, "accountId": aid_a, "plan": "g1-ultra-lite-tier",
+                    "g5": 20.0, "gw": 10.0, "c5": 0.0, "cw": 0.0, "dg5": 0.0, "dgw": 0.0, "dc5": 0.0, "dcw": 0.0,
+                    "events": [], "resets": {"g5": rst_a, "gw": rst_a, "c5": "", "cw": ""},
+                },
+            ],
+        )
+        self._write_jsonl_rows(self.paths.LEDGER_PATH, [])
+        self.dashboard_data._clear_caches()
+
+        # 1. Cold fast overview returns partial=True immediately with tail-sought pools
+        ov_cold = self.dashboard_data.build_overview_fast_payload(account_id="auto")
+        self.assertTrue(ov_cold["ok"])
+        self.assertTrue(ov_cold["partial"])
+        self.assertTrue(ov_cold["fromCache"])
+        self.assertEqual(ov_cold["account"]["selectedId"], aid_a)
+        self.assertAlmostEqual(ov_cold["live"]["pools"]["gemini_weekly"]["used"], 10.0, places=3)
+
+        # Historical cold fast overview resolves last refresh time cleanly
+        ov_hist = self.dashboard_data.build_overview_fast_payload(account_id=aid_b)
+        self.assertTrue(ov_hist["partial"])
+        self.assertFalse(ov_hist["account"]["isViewingActive"])
+        self.assertEqual(ov_hist["live"]["updatedAt"], t_hist.isoformat())
+        self.assertAlmostEqual(ov_hist["live"]["pools"]["gemini_weekly"]["used"], 2.0, places=3)
+
+        # 2. Warm cache populated by live build_dashboard_payload
+        live_snap_a = {
+            "source": "ls_rpc", "billingMode": "subscription", "plan": "g1-ultra-lite-tier", "planName": "Google AI Ultra",
+            "accountId": aid_a, "accountLabel": "li***a@ex.com", "updatedAt": now_dt.isoformat(),
+            "pools": {
+                "gemini_5h": {"bucketId": "g5", "family": "gemini", "cadence": "5h", "usedPercent": 24.0, "resetsAt": rst_a},
+                "gemini_weekly": {"bucketId": "gw", "family": "gemini", "cadence": "weekly", "usedPercent": 11.0, "resetsAt": rst_a},
+            },
+            "poolOrder": ["gemini_5h", "gemini_weekly"],
+        }
+        with mock.patch.object(self.dashboard_data, "fetch_quota_best", return_value=(live_snap_a, 4)):
+            self.dashboard_data.build_dashboard_payload(window="24h", live=True)
+
+        # Offline live=False build (e.g. export_summary) must NOT clobber warm live pools
+        self.dashboard_data.build_dashboard_payload(window="24h", live=False)
+
+        ov_warm = self.dashboard_data.build_overview_fast_payload(account_id="auto")
+        self.assertTrue(ov_warm["ok"])
+        self.assertFalse(ov_warm["partial"])
+        self.assertTrue(ov_warm["fromCache"])
+        self.assertIn("reconciliation", ov_warm)
+        self.assertIn("periods", ov_warm)
+        self.assertAlmostEqual(ov_warm["live"]["pools"]["gemini_weekly"]["used"], 11.0, places=3)
+
+        # 3. Fresher live_snap_hint overlays water levels in warm overview
+        newer_snap_a = dict(live_snap_a, pools={
+            "gemini_5h": {"bucketId": "g5", "family": "gemini", "cadence": "5h", "usedPercent": 28.0, "resetsAt": rst_a},
+            "gemini_weekly": {"bucketId": "gw", "family": "gemini", "cadence": "weekly", "usedPercent": 12.0, "resetsAt": rst_a},
+        })
+        ov_overlay = self.dashboard_data.build_overview_fast_payload(account_id="auto", live_snap_hint=newer_snap_a)
+        self.assertFalse(ov_overlay["partial"])
+        self.assertAlmostEqual(ov_overlay["live"]["pools"]["gemini_weekly"]["used"], 12.0, places=3)
+
+        # 4. Account switch hint invalidates stale auto cache cleanly
+        live_snap_b = dict(live_snap_a, accountId=aid_b, accountLabel="hi***b@ex.com", plan="g1-pro-tier", planName="Google AI Pro", pools={
+            "gemini_weekly": {"bucketId": "gw", "family": "gemini", "cadence": "weekly", "usedPercent": 3.0, "resetsAt": rst_b},
+        }, poolOrder=["gemini_weekly"])
+        ov_switched = self.dashboard_data.build_overview_fast_payload(account_id="auto", live_snap_hint=live_snap_b)
+        self.assertTrue(ov_switched["partial"])
+        self.assertEqual(ov_switched["account"]["selectedId"], aid_b)
+        self.assertAlmostEqual(ov_switched["live"]["pools"]["gemini_weekly"]["used"], 3.0, places=3)
 
 
 if __name__ == "__main__":

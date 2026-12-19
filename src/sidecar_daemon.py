@@ -125,9 +125,31 @@ class _DaemonState:
         self.port = 0
         self.ui_token = ""
         self.preload_js = b"// preload unavailable\n"
+        self.live_lock = threading.Lock()
+        self.last_live_snap = None
+        self.last_live_ts = 0.0
 
 
 STATE = _DaemonState()
+
+
+def _record_live_snap(snap):
+    if not isinstance(snap, dict) or not (snap.get("pools") or snap.get("billingMode") == "paygo"):
+        return
+    with STATE.live_lock:
+        STATE.last_live_snap = snap
+        STATE.last_live_ts = time.time()
+
+
+def _get_recent_live_snap(max_age_sec=180.0):
+    with STATE.live_lock:
+        snap = STATE.last_live_snap
+        ts = STATE.last_live_ts
+    if not snap:
+        return None
+    if max_age_sec is not None and (time.time() - ts) > float(max_age_sec):
+        return None
+    return snap
 
 
 def _load_preload_js():
@@ -208,6 +230,15 @@ class SidecarRequestHandler(BaseHTTPRequestHandler):
             if not snap:
                 self._send_json(503, {"ok": False, "error": "ls_quota_unavailable"})
                 return
+            if snap.get("accountId"):
+                common.record_account_seen(
+                    snap["accountId"],
+                    account_label=snap.get("accountLabel") or "",
+                    plan=snap.get("plan") or "",
+                    plan_name=snap.get("planName") or "",
+                    billing_mode=snap.get("billingMode") or "",
+                )
+            _record_live_snap(snap)
             self._send_json(200, snap)
             return
         self._send_json(404, {"ok": False, "error": "not_found"})
@@ -223,27 +254,65 @@ class SidecarRequestHandler(BaseHTTPRequestHandler):
         data = self._read_json_body()
         _maybe_reload_web_modules()
         try:
+            account_id = str(data.get("accountId") or "").strip() or None
+            if path == "/api/overview":
+                hint = _get_recent_live_snap(max_age_sec=180.0)
+                payload = dashboard_data.build_overview_fast_payload(
+                    account_id=account_id,
+                    live_snap_hint=hint,
+                )
+                self._send_json(200, payload)
+                return
             if path == "/api/dashboard":
                 window = str(data.get("window") or "24h")
                 recent = int(data.get("recent") or 25)
-                payload = dashboard_data.build_dashboard_payload(window=window, recent_n=recent, live=True)
+                since_raw = data.get("sinceTs")
+                until_raw = data.get("untilTs")
+                ledger_window = str(data.get("ledgerWindow") or "all")
+                ledger_since_raw = data.get("ledgerSinceTs")
+                ledger_until_raw = data.get("ledgerUntilTs")
+                prefer_cached_live = bool(data.get("preferCachedLive"))
+                cached_live = _get_recent_live_snap(max_age_sec=20.0) if prefer_cached_live else None
+                payload = dashboard_data.build_dashboard_payload(
+                    window=window,
+                    recent_n=recent,
+                    live=True,
+                    since_ts=(float(since_raw) if since_raw not in (None, "") else None),
+                    until_ts=(float(until_raw) if until_raw not in (None, "") else None),
+                    ledger_window=ledger_window,
+                    ledger_since_ts=(float(ledger_since_raw) if ledger_since_raw not in (None, "") else None),
+                    ledger_until_ts=(float(ledger_until_raw) if ledger_until_raw not in (None, "") else None),
+                    account_id=account_id,
+                    live_snap_override=cached_live,
+                )
+                if cached_live is None:
+                    fresh_live = dashboard_data.get_last_live_snap(max_age_sec=15.0)
+                    if fresh_live:
+                        _record_live_snap(fresh_live)
                 self._send_json(200, payload)
                 return
             if path == "/api/sessions":
                 days_raw = data.get("days")
+                since_raw = data.get("sinceTs")
+                until_raw = data.get("untilTs")
                 payload = session_telemetry.build_sessions_overview(
-                    window=str(data.get("window") or "week"),
+                    window=str(data.get("window") or "7d"),
                     project=str(data.get("project") or ""),
                     query=str(data.get("query") or ""),
                     sort_by=str(data.get("sortBy") or "tree_quota"),
                     limit=int(data.get("limit") or 50),
                     group_orphans=bool(data.get("groupOrphans", True)),
                     days=(int(days_raw) if days_raw not in (None, "") else None),
+                    since_ts=(float(since_raw) if since_raw not in (None, "") else None),
+                    until_ts=(float(until_raw) if until_raw not in (None, "") else None),
+                    account_id=account_id,
                 )
                 self._send_json(200, payload)
                 return
             if path == "/api/session_detail":
                 days_raw = data.get("days")
+                since_raw = data.get("sinceTs")
+                until_raw = data.get("untilTs")
                 payload = session_telemetry.build_session_detail(
                     conv_id=str(data.get("id") or data.get("convId") or ""),
                     window=str(data.get("window") or "all"),
@@ -251,6 +320,9 @@ class SidecarRequestHandler(BaseHTTPRequestHandler):
                     top_tools=int(data.get("topTools") or 12),
                     days=(int(days_raw) if days_raw not in (None, "") else None),
                     group_orphans=bool(data.get("groupOrphans", True)),
+                    since_ts=(float(since_raw) if since_raw not in (None, "") else None),
+                    until_ts=(float(until_raw) if until_raw not in (None, "") else None),
+                    account_id=account_id,
                 )
                 self._send_json(200, payload)
                 return
@@ -294,6 +366,10 @@ def _ticker_loop():
                 rec = agy_monitor.run_tick()
                 STATE.last_tick_ts = time.time()
                 STATE.last_tick_iso = str((rec or {}).get("iso") or "")
+                probed = agy_monitor.get_last_probed_snap(max_age_sec=120.0)
+                if probed:
+                    _record_live_snap(probed)
+                dashboard_data.warm_overview_cache(live_snap=probed)
             except Exception:
                 STATE.last_tick_ts = time.time()
         if (

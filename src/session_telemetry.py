@@ -646,11 +646,31 @@ def _discover_conv_ids(brain_dir, db_summaries, ledger_rows):
     return sorted(cids)
 
 
-def _get_calibration_context(ledger_rows=None):
+def _get_calibration_context(ledger_rows=None, account_id=None):
     """Read-only snapshot of main monitor calibrated rates, ratios & quota week boundaries."""
-    rate_preset = agy_usage.get_rate_preset()
+    selected_aid = ""
+    account_filter_enabled = False
+    step_account_map = {}
+    step_model_map = {}
+    time_anchors = []
+    fallback_aid = ""
+    sel_plan = ""
+    sel_plan_name = ""
+
     if ledger_rows is None:
-        snap = agy_usage.get_calibration_snapshot_cached(_paths.MONITOR_LOG, _paths.LEDGER_PATH)
+        all_mon_raw = agy_usage.load_monitor_rows_cached(_paths.MONITOR_LOG)
+        all_led_raw = agy_usage.load_raw_ledger_cached(_paths.LEDGER_PATH)
+        accounts = agy_usage.discover_accounts(mon_rows=all_mon_raw, ledger_rows=all_led_raw)
+        selected_aid = agy_usage.resolve_active_account_id(
+            requested_account_id=account_id, mon_rows=all_mon_raw, ledger_rows=all_led_raw
+        )
+        sel_acct = next((a for a in accounts if a["accountId"] == selected_aid), {})
+        sel_plan = str(sel_acct.get("plan") or "")
+        sel_plan_name = str(sel_acct.get("planName") or "")
+
+        snap = agy_usage.get_calibration_snapshot_cached(
+            _paths.MONITOR_LOG, _paths.LEDGER_PATH, account_id=(selected_aid or None)
+        )
         rows = snap["ledgerRows"]
         mon_rows = snap["monAll"]
         base_clean = snap["baseClean"]
@@ -663,8 +683,50 @@ def _get_calibration_context(ledger_rows=None):
         weekly_rates = snap["weeklyRates"]
         model_samples = snap["modelSamples"]
         rate_schedules = snap["rateSchedules"]
+
+        distinct_aids = {a["accountId"] for a in accounts if a.get("accountId")}
+        for r in all_led_raw:
+            cu = str(r.get("conversationUuid") or "").strip()
+            rm = str(r.get("model") or "").strip()
+            if not cu or not rm or rm == "auto":
+                continue
+            for s in r.get("tokenSteps") or []:
+                if isinstance(s, dict) and s.get("step") is not None and not str(s.get("model") or "").strip():
+                    try:
+                        step_model_map[(cu, int(s["step"]))] = rm
+                    except (TypeError, ValueError):
+                        pass
+        if selected_aid and selected_aid != "all" and len(distinct_aids) > 1:
+            account_filter_enabled = True
+            for r in all_led_raw:
+                cu = str(r.get("conversationUuid") or "").strip()
+                if not cu:
+                    continue
+                r_aid = _common.row_account_id(r)
+                for s in r.get("tokenSteps") or []:
+                    if isinstance(s, dict) and s.get("step") is not None:
+                        try:
+                            step_account_map[(cu, int(s["step"]))] = r_aid
+                        except (TypeError, ValueError):
+                            pass
+            time_anchors = agy_usage.build_account_time_anchors(
+                mon_rows=all_mon_raw, ledger_rows=all_led_raw
+            )
+            reg = _common.load_accounts_registry()
+            fallback_aid = str(reg.get("lastActiveAccountId") or selected_aid).strip()
     else:
         rows = ledger_rows
+        for r in rows or []:
+            cu = str(r.get("conversationUuid") or "").strip()
+            rm = str(r.get("model") or "").strip()
+            if not cu or not rm or rm == "auto":
+                continue
+            for s in r.get("tokenSteps") or []:
+                if isinstance(s, dict) and s.get("step") is not None and not str(s.get("model") or "").strip():
+                    try:
+                        step_model_map[(cu, int(s["step"]))] = rm
+                    except (TypeError, ValueError):
+                        pass
         mon_rows = agy_usage.load_monitor_rows_cached(_paths.MONITOR_LOG)
         base_clean = agy_usage.clean_monitor_timeline_cached(_paths.MONITOR_LOG, mon_all=mon_rows) if mon_rows else None
         if rows:
@@ -694,6 +756,10 @@ def _get_calibration_context(ledger_rows=None):
             )
             weekly_rates, model_samples, rate_schedules = {}, {}, {}
 
+    rate_preset = agy_usage.get_rate_preset(
+        account_id=(selected_aid or None), plan=sel_plan, plan_name=sel_plan_name
+    )
+
     now = datetime.now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     days7_start = now - timedelta(days=7)
@@ -705,6 +771,12 @@ def _get_calibration_context(ledger_rows=None):
         clean_rows=base_clean,
     )
     return {
+        "accountId": selected_aid,
+        "accountFilterEnabled": account_filter_enabled,
+        "stepAccountMap": step_account_map,
+        "stepModelMap": step_model_map,
+        "timeAnchors": time_anchors,
+        "fallbackAccountId": fallback_aid,
         "rows": rows,
         "now": now,
         "todayStart": today_start,
@@ -722,29 +794,60 @@ def _get_calibration_context(ledger_rows=None):
     }
 
 
-def _resolve_window(window, days, cal):
+def _resolve_window(window, days, cal, since_ts=None, until_ts=None):
     now = cal["now"]
+    now_ts = now.timestamp()
+    shifted = False
+    end_dt = now
+    end_ts = None
+
+    if until_ts is not None:
+        try:
+            u_val = float(until_ts)
+            if u_val > 0 and u_val < now_ts - 60.0:
+                end_dt = datetime.fromtimestamp(u_val)
+                end_ts = u_val
+                shifted = True
+        except (TypeError, ValueError):
+            pass
+
     if days is not None:
         d = int(days)
         if d <= 0:
-            return "all", None, 0.0
-        dt = now - timedelta(days=d)
-        return f"{d}d", dt, dt.timestamp()
+            return "all", None, 0.0, None, None, False
+        dt = end_dt - timedelta(days=d)
+        return f"{d}d", dt, dt.timestamp(), (end_dt if shifted else None), end_ts, shifted
 
     w = str(window or "week").strip().lower()
-    if w == "today":
-        dt = cal["todayStart"]
-        return "today", dt, dt.timestamp()
-    if w == "24h":
-        dt = now - timedelta(hours=24)
-        return "24h", dt, dt.timestamp()
-    if w == "7d":
-        dt = now - timedelta(days=7)
-        return "7d", dt, dt.timestamp()
     if w == "all":
-        return "all", None, 0.0
-    dt = cal["quotaWkStart"]
-    return "week", dt, dt.timestamp()
+        return "all", None, 0.0, None, None, False
+    if w == "custom":
+        start_dt = None
+        if since_ts is not None:
+            try:
+                s_val = float(since_ts)
+                if s_val > 0:
+                    start_dt = datetime.fromtimestamp(s_val)
+            except (TypeError, ValueError):
+                start_dt = None
+        if start_dt is not None and start_dt > end_dt:
+            start_dt = end_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        cutoff = start_dt.timestamp() if start_dt is not None else 0.0
+        return "custom", start_dt, cutoff, (end_dt if shifted else None), end_ts, shifted
+    if w == "today":
+        dt = end_dt.replace(hour=0, minute=0, second=0, microsecond=0) if shifted else cal["todayStart"]
+        return "today", dt, dt.timestamp(), (end_dt if shifted else None), end_ts, shifted
+    if w == "24h":
+        dt = end_dt - timedelta(hours=24)
+        return "24h", dt, dt.timestamp(), (end_dt if shifted else None), end_ts, shifted
+    if w == "7d":
+        dt = end_dt - timedelta(days=7)
+        return "7d", dt, dt.timestamp(), (end_dt if shifted else None), end_ts, shifted
+    if w == "30d":
+        dt = end_dt - timedelta(days=30)
+        return "30d", dt, dt.timestamp(), (end_dt if shifted else None), end_ts, shifted
+    dt = (end_dt - timedelta(days=7)) if shifted else cal["quotaWkStart"]
+    return "week", dt, dt.timestamp(), (end_dt if shifted else None), end_ts, shifted
 
 
 def _resolve_node_meta(cid, db_rec, ann_rec, entry_rec, proj_map, ws_by_uuid):
@@ -806,7 +909,9 @@ def _resolve_node_meta(cid, db_rec, ann_rec, entry_rec, proj_map, ws_by_uuid):
     }
 
 
-def _evaluate_node_steps(entry_rec, models_list, tools_list, cal, cutoff_ts, last_ts_hint=0.0):
+def _evaluate_node_steps(
+    entry_rec, models_list, tools_list, cal, cutoff_ts, last_ts_hint=0.0, end_ts=None, conv_id=""
+):
     """Aggregate window-filtered metrics, per-model breakdown, tool attribution & expensive steps."""
     steps = (entry_rec or {}).get("steps") or []
     weekly_rates = cal["weeklyRates"]
@@ -814,6 +919,12 @@ def _evaluate_node_steps(entry_rec, models_list, tools_list, cal, cutoff_ts, las
     rate_preset = cal["ratePreset"]
     gem_ratio = cal["gemRatio"]
     cg_ratio = cal["cgRatio"]
+    acct_filter = bool(cal.get("accountFilterEnabled"))
+    target_aid = str(cal.get("accountId") or "")
+    step_acct_map = cal.get("stepAccountMap") or {}
+    step_model_map = cal.get("stepModelMap") or {}
+    time_anchors = cal.get("timeAnchors") or []
+    fallback_aid = str(cal.get("fallbackAccountId") or "")
 
     m_cnt = len(models_list)
     t_cnt = len(tools_list)
@@ -846,17 +957,31 @@ def _evaluate_node_steps(entry_rec, models_list, tools_list, cal, cutoff_ts, las
         eff_ts = ts_val if ts_val > 0 else float(last_ts_hint or 0.0)
         if cutoff_ts > 0.0 and eff_ts < cutoff_ts:
             continue
+        if end_ts is not None and eff_ts > end_ts:
+            continue
+        if acct_filter and target_aid:
+            s_aid = step_acct_map.get((conv_id, step_idx))
+            if not s_aid:
+                s_aid = agy_usage.infer_account_id_for_timestamp(
+                    eff_ts, time_anchors, fallback_account_id=fallback_aid
+                )
+            if s_aid != target_aid:
+                continue
 
         if eff_ts > win_last_ts:
             win_last_ts = eff_ts
 
         mid = int(st[2] or 0)
+        flags = int(st[6] or 0)
         m_name = models_list[mid] if 0 <= mid < m_cnt else ""
+        if conv_id and (not m_name or (flags & 1)):
+            mapped_m = step_model_map.get((conv_id, step_idx), "")
+            if mapped_m:
+                m_name = mapped_m
         m_label = m_name or "auto"
         s_in = int(st[3] or 0)
         s_cr = int(st[4] or 0)
         s_out = int(st[5] or 0)
-        flags = int(st[6] or 0)
         t_ids = st[7] or []
         s_tot = s_in + s_cr + s_out
         s_prompt = s_in + s_cr
@@ -1034,6 +1159,9 @@ def _build_forest_and_metrics(
     cal=None,
     ledger_rows=None,
     group_orphans=True,
+    since_ts=None,
+    until_ts=None,
+    account_id=None,
 ):
     """Build complete session tree + cached metrics across all local sessions."""
     brain_dir = _paths.BRAIN_DIR
@@ -1043,10 +1171,12 @@ def _build_forest_and_metrics(
     proj_dir = _paths.PROJECTS_DIR
 
     if cal is None:
-        cal = _get_calibration_context(ledger_rows=ledger_rows)
+        cal = _get_calibration_context(ledger_rows=ledger_rows, account_id=account_id)
     rows = ledger_rows if ledger_rows is not None else cal["rows"]
 
-    win_key, win_start_dt, cutoff_ts = _resolve_window(window, days, cal)
+    win_key, win_start_dt, cutoff_ts, win_end_dt, end_ts, shifted = _resolve_window(
+        window, days, cal, since_ts=since_ts, until_ts=until_ts
+    )
 
     proj_map = _load_projects_map(proj_dir)
     ann_map = _load_annotations_map(ann_dir)
@@ -1060,6 +1190,12 @@ def _build_forest_and_metrics(
     tools_list = cache_obj["tools"]
     entries = cache_obj["entries"]
 
+    earliest_ts = None
+    for er in entries.values():
+        fts = float(er.get("firstTs") or 0.0)
+        if fts > 0 and (earliest_ts is None or fts < earliest_ts):
+            earliest_ts = fts
+
     nodes = {}
     for cid in all_cids:
         db_rec = db_summaries.get(cid)
@@ -1067,7 +1203,14 @@ def _build_forest_and_metrics(
         entry_rec = entries.get(cid)
         meta = _resolve_node_meta(cid, db_rec, ann_rec, entry_rec, proj_map, ws_by_uuid)
         self_m, by_m, by_t, step_recs = _evaluate_node_steps(
-            entry_rec, models_list, tools_list, cal, cutoff_ts, last_ts_hint=meta["lastTs"]
+            entry_rec,
+            models_list,
+            tools_list,
+            cal,
+            cutoff_ts,
+            last_ts_hint=meta["lastTs"],
+            end_ts=end_ts,
+            conv_id=cid,
         )
         nodes[cid] = {
             "meta": meta,
@@ -1365,7 +1508,11 @@ def _build_forest_and_metrics(
         "cal": cal,
         "winKey": win_key,
         "winStartDt": win_start_dt,
+        "winEndDt": win_end_dt,
         "cutoffTs": cutoff_ts,
+        "endTs": end_ts,
+        "earliestTs": earliest_ts,
+        "shifted": shifted,
         "nodes": nodes,
         "topRootIds": top_root_ids,
         "cacheStats": {
@@ -1470,6 +1617,9 @@ def build_sessions_overview(
     group_orphans=True,
     days=None,
     ledger_rows=None,
+    since_ts=None,
+    until_ts=None,
+    account_id=None,
 ):
     """Build project rollup, reconciliation bar & top session/subagent tree list."""
     forest = _build_forest_and_metrics(
@@ -1477,11 +1627,18 @@ def build_sessions_overview(
         days=days,
         ledger_rows=ledger_rows,
         group_orphans=bool(group_orphans),
+        since_ts=since_ts,
+        until_ts=until_ts,
+        account_id=account_id,
     )
     cal = forest["cal"]
     nodes = forest["nodes"]
     win_key = forest["winKey"]
     win_start_dt = forest["winStartDt"]
+    win_end_dt = forest["winEndDt"]
+    cutoff_ts = forest["cutoffTs"]
+    earliest_ts = forest["earliestTs"]
+    shifted = forest["shifted"]
 
     # Global (unfiltered) sums over real nodes only (zero double-counting!)
     real_nodes_active = [
@@ -1632,6 +1789,7 @@ def build_sessions_overview(
             cal["rows"],
             win_start_dt,
             cal["weeklyRates"],
+            until_dt=win_end_dt,
             five_h_to_weekly=(1.0 / cal["gemRatio"]),
             rate_preset=cal["ratePreset"],
             rate_schedules=cal["rateSchedules"],
@@ -1648,9 +1806,31 @@ def build_sessions_overview(
 
     return {
         "ok": True,
+        "accountId": cal.get("accountId") or "",
         "generatedAt": cal["now"].strftime("%Y-%m-%d %H:%M:%S"),
         "window": win_key,
         "windowSinceIso": win_start_dt.strftime("%Y-%m-%d %H:%M") if win_start_dt else "all",
+        "windowEndIso": (win_end_dt or cal["now"]).strftime("%Y-%m-%d %H:%M") if (win_start_dt or win_end_dt) else "",
+        "windowStartDate": (
+            win_start_dt.strftime("%Y-%m-%d")
+            if win_start_dt
+            else (datetime.fromtimestamp(earliest_ts).strftime("%Y-%m-%d") if earliest_ts else "")
+        ),
+        "windowEndDate": (win_end_dt or cal["now"]).strftime("%Y-%m-%d"),
+        "windowStartTs": round(cutoff_ts, 1) if cutoff_ts else 0.0,
+        "windowEndTs": round((win_end_dt or cal["now"]).timestamp(), 1),
+        "earliestIso": (
+            datetime.fromtimestamp(earliest_ts).strftime("%Y-%m-%d %H:%M")
+            if earliest_ts
+            else ""
+        ),
+        "earliestDate": (
+            datetime.fromtimestamp(earliest_ts).strftime("%Y-%m-%d")
+            if earliest_ts
+            else ""
+        ),
+        "hasOlder": bool(win_key != "all" and earliest_ts and cutoff_ts > 0 and earliest_ts < cutoff_ts - 60.0),
+        "shifted": shifted,
         "calibration": {
             "ratePreset": cal["ratePreset"],
             "gemRatio": round(cal["gemRatio"], 4),
@@ -1725,6 +1905,9 @@ def build_session_detail(
     days=None,
     group_orphans=True,
     ledger_rows=None,
+    since_ts=None,
+    until_ts=None,
+    account_id=None,
 ):
     """Return deep model, context health, tool attribution & expensive-step detail for one tree node."""
     forest = _build_forest_and_metrics(
@@ -1732,6 +1915,9 @@ def build_session_detail(
         days=days,
         ledger_rows=ledger_rows,
         group_orphans=bool(group_orphans),
+        since_ts=since_ts,
+        until_ts=until_ts,
+        account_id=account_id,
     )
     nodes = forest["nodes"]
     target_id = _find_target_node(nodes, conv_id)
@@ -1867,6 +2053,7 @@ def build_session_detail(
     tree_m = ser_node["tree"]
     return {
         "ok": True,
+        "accountId": forest["cal"].get("accountId") or "",
         "window": forest["winKey"],
         "windowSinceIso": forest["winStartDt"].strftime("%Y-%m-%d %H:%M") if forest["winStartDt"] else "all",
         "meta": {

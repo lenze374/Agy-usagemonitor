@@ -4,6 +4,7 @@
 
 import contextlib
 import ctypes
+import hashlib
 import json
 import os
 import plistlib
@@ -26,7 +27,14 @@ try:
 except ImportError:
     msvcrt = None
 
-from paths import SIDECAR_STATE_PATH
+from paths import ACCOUNTS_PATH, SIDECAR_STATE_PATH
+
+LEGACY_ACCOUNT_ID = "legacy"
+_USER_STATUS_CACHE_LOCK = threading.Lock()
+_USER_STATUS_CACHE = {}
+_USER_STATUS_TTL_SEC = 10.0
+_LEGACY_ALIAS_CACHE_LOCK = threading.Lock()
+_LEGACY_ALIAS_CACHE = {"path": None, "stat": None, "checked": 0.0, "alias": ""}
 
 CANONICAL_POOL_ORDER = (
     "gemini_5h",
@@ -283,8 +291,460 @@ def _ls_post_json(addr, csrf, method, body_bytes, timeout_sec):
     return json.loads(raw)
 
 
+def mask_email(raw):
+    """Mask an email address or display name so raw PII is never stored on disk."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "@" in s:
+        local, domain = s.split("@", 1)
+        if len(local) <= 1:
+            masked = "*"
+        elif len(local) <= 3:
+            masked = local[0] + "***"
+        else:
+            masked = local[:2] + "***" + local[-1]
+        return f"{masked}@{domain}"
+    return (s[:2] + "***") if len(s) > 2 else "***"
+
+
+def clear_legacy_alias_cache():
+    """Clear cached `legacyAccountId` lookup from `accounts.json`."""
+    with _LEGACY_ALIAS_CACHE_LOCK:
+        _LEGACY_ALIAS_CACHE["path"] = None
+        _LEGACY_ALIAS_CACHE["stat"] = None
+        _LEGACY_ALIAS_CACHE["checked"] = 0.0
+        _LEGACY_ALIAS_CACHE["alias"] = ""
+
+
+def get_legacy_account_alias(path=None):
+    """Return accountId bound to untagged legacy history in `accounts.json` (or '' if unbound)."""
+    target = path or ACCOUNTS_PATH
+    if not target:
+        return ""
+    now_m = time.monotonic()
+    with _LEGACY_ALIAS_CACHE_LOCK:
+        if _LEGACY_ALIAS_CACHE["path"] == target and (now_m - _LEGACY_ALIAS_CACHE["checked"]) < 0.25:
+            return _LEGACY_ALIAS_CACHE["alias"]
+    try:
+        st = os.stat(target)
+        stat_key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        with _LEGACY_ALIAS_CACHE_LOCK:
+            _LEGACY_ALIAS_CACHE["path"] = target
+            _LEGACY_ALIAS_CACHE["stat"] = None
+            _LEGACY_ALIAS_CACHE["checked"] = now_m
+            _LEGACY_ALIAS_CACHE["alias"] = ""
+        return ""
+    with _LEGACY_ALIAS_CACHE_LOCK:
+        if _LEGACY_ALIAS_CACHE["path"] == target and _LEGACY_ALIAS_CACHE["stat"] == stat_key:
+            _LEGACY_ALIAS_CACHE["checked"] = now_m
+            return _LEGACY_ALIAS_CACHE["alias"]
+    reg = load_accounts_registry(path=target)
+    alias = str(reg.get("legacyAccountId") or "").strip()
+    if alias == LEGACY_ACCOUNT_ID:
+        alias = ""
+    with _LEGACY_ALIAS_CACHE_LOCK:
+        _LEGACY_ALIAS_CACHE["path"] = target
+        _LEGACY_ALIAS_CACHE["stat"] = stat_key
+        _LEGACY_ALIAS_CACHE["checked"] = now_m
+        _LEGACY_ALIAS_CACHE["alias"] = alias
+    return alias
+
+
+def row_account_id(row, legacy_alias=None):
+    """
+    Return normalized accountId for a ledger/monitor row.
+    Untagged historical rows map to `legacyAccountId` (if bound in `accounts.json`) or `'legacy'`.
+    """
+    val = str((row or {}).get("accountId") or "").strip()
+    if val:
+        return val
+    alias = get_legacy_account_alias() if legacy_alias is None else str(legacy_alias or "").strip()
+    return alias or LEGACY_ACCOUNT_ID
+
+
+def is_non_ultra_plan(plan="", plan_name=""):
+    """Return True when plan metadata clearly indicates a non-Ultra tier (Pro/Free/PayGo/etc.)."""
+    combined = f"{plan or ''} {plan_name or ''}".lower()
+    if not combined.strip() or "ultra" in combined:
+        return False
+    return any(tok in combined for tok in ("pro", "free", "paygo", "individual", "starter", "standard"))
+
+
+def derive_account_identity(payload):
+    """
+    Extract deterministic privacy-safe account identity and tier metadata from
+    a GetUserStatus response dict without returning raw email or user name.
+    """
+    if not isinstance(payload, dict):
+        return {"accountId": "", "accountLabel": "", "plan": "", "planName": ""}
+    us = payload.get("userStatus") if isinstance(payload.get("userStatus"), dict) else payload
+    email = str(us.get("email") or "").strip()
+    name = str(us.get("name") or "").strip()
+    user_tier = us.get("userTier") if isinstance(us.get("userTier"), dict) else {}
+    plan_status = us.get("planStatus") if isinstance(us.get("planStatus"), dict) else {}
+    plan_info = plan_status.get("planInfo") if isinstance(plan_status.get("planInfo"), dict) else {}
+
+    if email:
+        account_id = "acct_" + hashlib.sha256(email.lower().encode("utf-8")).hexdigest()[:12]
+        account_label = mask_email(email)
+    elif name:
+        account_id = "acct_" + hashlib.sha256(("name:" + name.lower()).encode("utf-8")).hexdigest()[:12]
+        account_label = mask_email(name)
+    else:
+        account_id = ""
+        account_label = ""
+
+    plan = str(user_tier.get("id") or plan_info.get("teamsTier") or "").strip()
+    plan_name = str(user_tier.get("name") or plan_info.get("planName") or "").strip()
+    return {
+        "accountId": account_id,
+        "accountLabel": account_label,
+        "plan": plan,
+        "planName": plan_name,
+    }
+
+
+def clear_user_status_cache():
+    """Clear in-memory GetUserStatus identity cache (e.g. after logout/offline transition)."""
+    with _USER_STATUS_CACHE_LOCK:
+        _USER_STATUS_CACHE.clear()
+
+
+def fetch_ls_user_status(ls_addr=None, csrf_token=None, timeout_sec=2.0, force_refresh=False):
+    """Fail-open cached fetch of GetUserStatus from the local Antigravity Language Server."""
+    addr = ls_addr or os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    csrf = csrf_token or os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if not addr or not csrf:
+        return None
+    now = time.time()
+    if not force_refresh:
+        with _USER_STATUS_CACHE_LOCK:
+            cached = _USER_STATUS_CACHE.get(addr)
+            if cached is not None and (now - cached[0]) < _USER_STATUS_TTL_SEC:
+                return cached[1]
+    try:
+        payload = _ls_post_json(addr, csrf, "GetUserStatus", b"{}", timeout_sec)
+        if isinstance(payload, dict):
+            with _USER_STATUS_CACHE_LOCK:
+                _USER_STATUS_CACHE[addr] = (time.time(), payload)
+            return payload
+    except Exception:
+        return None
+    return None
+
+
+def load_accounts_registry(path=ACCOUNTS_PATH):
+    """Load privacy-safe local account registry (`accounts.json`); strictly fail-open."""
+    default = {
+        "version": 1,
+        "lastActiveAccountId": "",
+        "legacyAccountId": "",
+        "legacyAutoClaimDisabled": False,
+        "accounts": {},
+    }
+    if not path or not os.path.isfile(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return default
+        accts = raw.get("accounts")
+        if not isinstance(accts, dict):
+            accts = {}
+        leg_aid = str(raw.get("legacyAccountId") or "").strip()
+        if leg_aid == LEGACY_ACCOUNT_ID:
+            leg_aid = ""
+        return {
+            "version": int(raw.get("version") or 1),
+            "lastActiveAccountId": str(raw.get("lastActiveAccountId") or "").strip(),
+            "legacyAccountId": leg_aid,
+            "legacyAutoClaimDisabled": bool(raw.get("legacyAutoClaimDisabled")),
+            "accounts": accts,
+        }
+    except Exception:
+        return default
+
+
+def set_legacy_account_alias(account_id, path=ACCOUNTS_PATH, disable_auto_claim=None):
+    """
+    Non-destructively bind (or unbind with `account_id=''`) untagged historical records
+    to a real account in `accounts.json`. Strictly fail-open and reversible.
+    """
+    if not path:
+        return ""
+    aid = str(account_id or "").strip()
+    if aid == LEGACY_ACCOUNT_ID:
+        aid = ""
+    try:
+        with file_lock(path + ".lock", timeout_sec=3.0):
+            reg = load_accounts_registry(path=path)
+            reg["version"] = 1
+            reg["legacyAccountId"] = aid
+            if disable_auto_claim is not None:
+                reg["legacyAutoClaimDisabled"] = bool(disable_auto_claim)
+            elif aid:
+                reg["legacyAutoClaimDisabled"] = False
+            else:
+                reg["legacyAutoClaimDisabled"] = True
+            atomic_write_text(path, json.dumps(reg, indent=2, ensure_ascii=False) + "\n")
+    except Exception:
+        return ""
+    clear_legacy_alias_cache()
+    return aid
+
+
+def _find_last_untagged_monitor_row(mon_rows=None, monitor_log=None):
+    """Locate the most recent raw untagged `ok` row in monitor history (without rewriting files)."""
+    if mon_rows is not None:
+        for r in reversed(mon_rows):
+            if (
+                isinstance(r, dict)
+                and r.get("ok")
+                and not str(r.get("accountId") or "").strip()
+                and r.get("billingMode") != "paygo"
+            ):
+                return r
+        return None
+    if not monitor_log or not os.path.isfile(monitor_log):
+        return None
+    try:
+        size = os.path.getsize(monitor_log)
+        if size <= 0:
+            return None
+        with open(monitor_log, "rb") as f:
+            for chunk_bytes in (262144, 2097152, size):
+                seek_pos = max(0, size - chunk_bytes)
+                f.seek(seek_pos)
+                data = f.read(size - seek_pos)
+                lines = data.splitlines()
+                if seek_pos > 0 and lines:
+                    lines = lines[1:]
+                for raw in reversed(lines):
+                    if not raw.strip():
+                        continue
+                    try:
+                        obj = json.loads(raw.decode("utf-8", errors="ignore"))
+                    except Exception:
+                        continue
+                    if (
+                        isinstance(obj, dict)
+                        and obj.get("ok")
+                        and not str(obj.get("accountId") or "").strip()
+                        and obj.get("billingMode") != "paygo"
+                    ):
+                        return obj
+                if seek_pos == 0:
+                    break
+    except Exception:
+        return None
+    return None
+
+
+def _find_last_untagged_ledger_row(ledger_rows=None, ledger_path=None):
+    """Locate the most recent raw untagged ledger row for tier/pool fallback matching."""
+    if ledger_rows is not None:
+        for r in reversed(ledger_rows):
+            if isinstance(r, dict) and not str(r.get("accountId") or "").strip():
+                return r
+        return None
+    if not ledger_path or not os.path.isfile(ledger_path):
+        return None
+    try:
+        size = os.path.getsize(ledger_path)
+        if size <= 0:
+            return None
+        with open(ledger_path, "rb") as f:
+            for chunk_bytes in (262144, 2097152, size):
+                seek_pos = max(0, size - chunk_bytes)
+                f.seek(seek_pos)
+                data = f.read(size - seek_pos)
+                lines = data.splitlines()
+                if seek_pos > 0 and lines:
+                    lines = lines[1:]
+                for raw in reversed(lines):
+                    if not raw.strip():
+                        continue
+                    try:
+                        obj = json.loads(raw.decode("utf-8", errors="ignore"))
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict) and not str(obj.get("accountId") or "").strip():
+                        return obj
+                if seek_pos == 0:
+                    break
+    except Exception:
+        return None
+    return None
+
+
+def maybe_auto_claim_legacy_account(
+    account_id,
+    live_pools,
+    plan="",
+    plan_name="",
+    mon_rows=None,
+    ledger_rows=None,
+    monitor_log=None,
+    ledger_path=None,
+    accounts_path=ACCOUNTS_PATH,
+    now_ts=None,
+):
+    """
+    Safely auto-claim untagged legacy history into `account_id` when live pool reset
+    timestamps and water levels prove it is the same account (zero false merges across accounts).
+    O(1) no-op once claimed or when auto-claim was explicitly disabled.
+    """
+    aid = str(account_id or "").strip()
+    if not aid or aid == LEGACY_ACCOUNT_ID or not isinstance(live_pools, dict) or not live_pools:
+        return ""
+    if not accounts_path:
+        return ""
+    reg = load_accounts_registry(path=accounts_path)
+    if reg.get("legacyAccountId") or reg.get("legacyAutoClaimDisabled"):
+        return ""
+
+    last_mon = _find_last_untagged_monitor_row(mon_rows=mon_rows, monitor_log=monitor_log)
+    last_led = _find_last_untagged_ledger_row(ledger_rows=ledger_rows, ledger_path=ledger_path)
+    if last_mon is None and last_led is None:
+        return ""
+
+    leg_plan = str((last_led or {}).get("plan") or (last_mon or {}).get("plan") or "").strip()
+    leg_plan_name = str((last_led or {}).get("planName") or "").strip()
+    if (leg_plan or leg_plan_name) and (plan or plan_name):
+        if is_non_ultra_plan(leg_plan, leg_plan_name) != is_non_ultra_plan(plan, plan_name):
+            return ""
+
+    cur_ts = float(now_ts) if now_ts is not None else time.time()
+
+    def _extract_leg_pool(pk, mk):
+        if last_mon is not None:
+            used = last_mon.get(mk)
+            rst = ((last_mon.get("resets") or {}).get(mk) or "").strip()
+            if used is not None:
+                return float(used), rst
+        if last_led is not None:
+            p = (last_led.get("pools") or {}).get(pk) or {}
+            used = p.get("end") if p.get("end") is not None else p.get("start")
+            rst = str(p.get("resetsAt") or "").strip()
+            if used is not None:
+                return float(used), rst
+        return None, ""
+
+    def _extract_live_pool(pk):
+        p = live_pools.get(pk)
+        if not isinstance(p, dict):
+            return None, ""
+        used = p.get("usedPercent")
+        if used is None:
+            used = p.get("used")
+        rst = str(p.get("resetsAt") or "").strip()
+        return (float(used) if used is not None else None), rst
+
+    matched = []
+    for pk, mk, is_weekly in (
+        ("gemini_weekly", "gw", True),
+        ("claude_gpt_weekly", "cw", True),
+        ("gemini_5h", "g5", False),
+    ):
+        leg_used, leg_rst = _extract_leg_pool(pk, mk)
+        live_used, live_rst = _extract_live_pool(pk)
+        leg_ep = parse_iso_epoch(leg_rst) if leg_rst else None
+        live_ep = parse_iso_epoch(live_rst) if live_rst else None
+
+        # Hard contradiction check on active future weekly reset windows
+        if is_weekly and leg_ep is not None and leg_used is not None and leg_used > 0.05:
+            if cur_ts < (leg_ep - 60.0):
+                if live_ep is None or abs(live_ep - leg_ep) > 300.0:
+                    return ""
+
+        # Strong fingerprint match requires non-zero anchored window on both sides
+        if (
+            leg_ep is not None
+            and live_ep is not None
+            and leg_used is not None
+            and live_used is not None
+            and leg_used > 0.001
+            and live_used > 0.001
+            and abs(live_ep - leg_ep) <= 90.0
+            and live_used >= (leg_used - 2.05)
+        ):
+            matched.append(pk)
+
+    if not matched:
+        return ""
+    return set_legacy_account_alias(aid, path=accounts_path, disable_auto_claim=False)
+
+
+def record_account_seen(
+    account_id,
+    account_label="",
+    plan="",
+    plan_name="",
+    billing_mode="",
+    path=ACCOUNTS_PATH,
+    now_ts=None,
+):
+    """Atomically upsert masked account metadata in `accounts.json` (fail-open)."""
+    aid = str(account_id or "").strip()
+    if not aid or aid == LEGACY_ACCOUNT_ID or not path:
+        return False
+    cur_ts = float(now_ts) if now_ts is not None else time.time()
+    cur_iso = datetime.fromtimestamp(cur_ts).astimezone().isoformat(timespec="seconds")
+    lbl = str(account_label or "").strip()
+    pl = str(plan or "").strip()
+    pln = str(plan_name or "").strip()
+    bm = str(billing_mode or "").strip()
+
+    try:
+        with file_lock(path + ".lock", timeout_sec=3.0):
+            reg = load_accounts_registry(path=path)
+            accts = reg.setdefault("accounts", {})
+            prev = accts.get(aid) if isinstance(accts.get(aid), dict) else None
+            if prev is not None:
+                eff_lbl = lbl or str(prev.get("label") or "")
+                eff_pl = pl or str(prev.get("plan") or "")
+                eff_pln = pln or str(prev.get("planName") or "")
+                eff_bm = bm or str(prev.get("billingMode") or "")
+                same_meta = (
+                    eff_lbl == str(prev.get("label") or "")
+                    and eff_pl == str(prev.get("plan") or "")
+                    and eff_pln == str(prev.get("planName") or "")
+                    and eff_bm == str(prev.get("billingMode") or "")
+                )
+                prev_ts = float(prev.get("lastSeenTs") or 0.0)
+                if same_meta and reg.get("lastActiveAccountId") == aid and (cur_ts - prev_ts) < 300.0:
+                    return False
+                first_iso = str(prev.get("firstSeenIso") or cur_iso)
+            else:
+                eff_lbl = lbl
+                eff_pl = pl
+                eff_pln = pln
+                eff_bm = bm
+                first_iso = cur_iso
+
+            accts[aid] = {
+                "accountId": aid,
+                "label": eff_lbl,
+                "plan": eff_pl,
+                "planName": eff_pln,
+                "billingMode": eff_bm,
+                "firstSeenIso": first_iso,
+                "lastSeenIso": cur_iso,
+                "lastSeenTs": round(cur_ts, 3),
+            }
+            reg["version"] = 1
+            reg["lastActiveAccountId"] = aid
+            atomic_write_text(path, json.dumps(reg, indent=2, ensure_ascii=False) + "\n")
+            return True
+    except Exception:
+        return False
+
+
 def fetch_ls_quota(ls_addr=None, csrf_token=None, timeout_sec=4.0, force_refresh=True):
-    """Query local Antigravity Language Server RPC RetrieveUserQuotaSummary (+ GetUserStatus if empty)."""
+    """Query local Antigravity Language Server RPC RetrieveUserQuotaSummary (+ GetUserStatus identity)."""
     addr = ls_addr or os.environ.get("ANTIGRAVITY_LS_ADDRESS")
     csrf = csrf_token or os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
     if not addr or not csrf:
@@ -294,34 +754,42 @@ def fetch_ls_quota(ls_addr=None, csrf_token=None, timeout_sec=4.0, force_refresh
         if force_refresh
         else [(b"{}", timeout_sec)]
     )
-    empty_parsed = None
+    selected_parsed = None
     for body, req_timeout in attempts:
         try:
             payload = _ls_post_json(addr, csrf, "RetrieveUserQuotaSummary", body, req_timeout)
             parsed = _parse_ls_quota_response(payload)
             if parsed and parsed.get("pools"):
-                return parsed
+                selected_parsed = parsed
+                break
             if parsed is not None:
-                empty_parsed = parsed
+                selected_parsed = parsed
         except Exception:
             continue
 
-    if empty_parsed is not None:
-        try:
-            st_payload = _ls_post_json(addr, csrf, "GetUserStatus", b"{}", min(2.0, timeout_sec))
-            if isinstance(st_payload, dict):
-                tier_id = (
-                    ((st_payload.get("userStatus") or {}).get("userTier") or {}).get("id") or ""
-                )
-                if tier_id == "agy-business-paygo-tier":
-                    empty_parsed["billingMode"] = "paygo"
-                    empty_parsed["plan"] = str(tier_id)
-                elif tier_id:
-                    empty_parsed["plan"] = str(tier_id)
-        except Exception:
-            pass
-        return empty_parsed
-    return None
+    if selected_parsed is None:
+        clear_user_status_cache()
+        return None
+
+    st_payload = fetch_ls_user_status(
+        ls_addr=addr,
+        csrf_token=csrf,
+        timeout_sec=min(2.0, timeout_sec),
+        force_refresh=force_refresh,
+    )
+    ident = derive_account_identity(st_payload) if st_payload else {
+        "accountId": "",
+        "accountLabel": "",
+        "plan": "",
+        "planName": "",
+    }
+    selected_parsed["accountId"] = ident["accountId"]
+    selected_parsed["accountLabel"] = ident["accountLabel"]
+    selected_parsed["plan"] = ident["plan"]
+    selected_parsed["planName"] = ident["planName"]
+    if ident["plan"] == "agy-business-paygo-tier" and not selected_parsed.get("pools"):
+        selected_parsed["billingMode"] = "paygo"
+    return selected_parsed
 
 
 def read_sidecar_state(state_path=SIDECAR_STATE_PATH):

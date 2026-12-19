@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -21,15 +22,20 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from common import (
+    LEGACY_ACCOUNT_ID,
     disp_width,
     ensure_utf8_stdio,
     fetch_quota_best,
+    get_legacy_account_alias,
+    maybe_auto_claim_legacy_account,
     pad_l,
     pad_r,
     parse_iso_epoch,
     read_sidecar_state,
+    record_account_seen,
+    row_account_id,
 )
-from paths import BRAIN_DIR, DATA_DIR, MONITOR_LOG
+from paths import ACCOUNTS_PATH, BRAIN_DIR, DATA_DIR, LEDGER_PATH, MONITOR_LOG
 
 
 def get_local_idle_seconds(now_ts):
@@ -72,7 +78,7 @@ def is_valid_ok_record(obj):
     return any(float(obj.get(k) or 0.0) > 0.0 for k in ("g5", "gw", "c5", "cw"))
 
 
-def read_last_ok_record(monitor_log=MONITOR_LOG):
+def read_last_ok_record(monitor_log=MONITOR_LOG, account_id=None):
     """O(1) tail read of monitor.jsonl to find the most recent clean ok=True snapshot."""
     if not os.path.isfile(monitor_log):
         return None
@@ -80,19 +86,29 @@ def read_last_ok_record(monitor_log=MONITOR_LOG):
         size = os.path.getsize(monitor_log)
         if size <= 0:
             return None
-        read_len = min(size, 32768)
-        with open(monitor_log, "rb") as f:
-            f.seek(size - read_len)
-            chunk = f.read(read_len).decode("utf-8", errors="replace")
-        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+        read_windows = (32768, 524288) if account_id is not None else (32768,)
         ok_rev = []
-        for ln in reversed(lines):
-            try:
-                obj = json.loads(ln)
-                if isinstance(obj, dict) and obj.get("ok") is True and is_valid_ok_record(obj):
+        for win_len in read_windows:
+            read_len = min(size, win_len)
+            with open(monitor_log, "rb") as f:
+                f.seek(size - read_len)
+                chunk = f.read(read_len).decode("utf-8", errors="replace")
+            if read_len < size and "\n" in chunk:
+                chunk = chunk.split("\n", 1)[1]
+            lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+            ok_rev = []
+            for ln in reversed(lines):
+                try:
+                    obj = json.loads(ln)
+                    if not (isinstance(obj, dict) and obj.get("ok") is True and is_valid_ok_record(obj)):
+                        continue
+                    if account_id is not None and row_account_id(obj) != account_id:
+                        continue
                     ok_rev.append(obj)
-            except Exception:
-                continue
+                except Exception:
+                    continue
+            if ok_rev or read_len >= size:
+                break
         if not ok_rev:
             return None
         fallback_ok = ok_rev[0]
@@ -116,16 +132,42 @@ def read_last_ok_record(monitor_log=MONITOR_LOG):
         return None
 
 
+_LAST_PROBE_LOCK = threading.Lock()
+_LAST_PROBED_SNAP = {"snap": None, "ts": 0.0}
+
+
+def get_last_probed_snap(max_age_sec=None):
+    """Return the most recent raw live quota snapshot fetched by `probe_antigravity_quota()`, or `None`."""
+    with _LAST_PROBE_LOCK:
+        snap = _LAST_PROBED_SNAP["snap"]
+        ts = _LAST_PROBED_SNAP["ts"]
+    if not snap:
+        return None
+    if max_age_sec is not None and (time.time() - ts) > float(max_age_sec):
+        return None
+    return snap
+
+
 def probe_antigravity_quota():
     """Probe local Antigravity quota via LS RPC -> Sidecar bridge."""
     try:
         snap, ms = fetch_quota_best(timeout_sec=6.0)
         if not snap:
             return False, "quota_unavailable", None, ms
+        with _LAST_PROBE_LOCK:
+            _LAST_PROBED_SNAP["snap"] = snap
+            _LAST_PROBED_SNAP["ts"] = time.time()
         billing_mode = snap.get("billingMode") or ""
+        meta = {
+            "accountId": str(snap.get("accountId") or "").strip(),
+            "accountLabel": str(snap.get("accountLabel") or "").strip(),
+            "plan": str(snap.get("plan") or "").strip(),
+            "planName": str(snap.get("planName") or "").strip(),
+            "billingMode": str(billing_mode).strip(),
+        }
         pools = snap.get("pools") or {}
         if billing_mode == "paygo":
-            return True, "", {"__billingMode__": "paygo"}, ms
+            return True, "", {"__billingMode__": "paygo", "__meta__": meta}, ms
         if not isinstance(pools, dict) or not pools:
             return False, "empty_rate_windows", None, ms
         windows = {}
@@ -137,6 +179,7 @@ def probe_antigravity_quota():
                 }
         if not windows:
             return False, "empty_rate_windows", None, ms
+        windows["__meta__"] = meta
         return True, "", windows, ms
     except Exception as e:
         return False, str(e)[:80], None, 0
@@ -160,6 +203,21 @@ def run_tick():
             "localActive": active_cnt,
         }
     elif wins and wins.get("__billingMode__") == "paygo":
+        meta = wins.get("__meta__") or {}
+        acct_id = str(meta.get("accountId") or "").strip()
+        plan = str(meta.get("plan") or "").strip()
+        if acct_id:
+            record_account_seen(
+                acct_id,
+                account_label=meta.get("accountLabel") or "",
+                plan=plan,
+                plan_name=meta.get("planName") or "",
+                billing_mode="paygo",
+                now_ts=now_ts,
+            )
+        eff_aid = acct_id or LEGACY_ACCOUNT_ID
+        last_any = read_last_ok_record(monitor_log=MONITOR_LOG, account_id=None)
+        account_switched = bool(last_any is not None and row_account_id(last_any) != eff_aid)
         rec = {
             "ts": round(now_ts, 3),
             "iso": iso_now,
@@ -168,7 +226,7 @@ def run_tick():
             "probeMs": probe_ms,
             "idleSec": idle_sec,
             "localActive": active_cnt,
-            "changed": False,
+            "changed": account_switched,
             "g5": 0.0,
             "gw": 0.0,
             "c5": 0.0,
@@ -177,10 +235,38 @@ def run_tick():
             "dgw": 0.0,
             "dc5": 0.0,
             "dcw": 0.0,
-            "events": [],
+            "events": ["account_switch"] if account_switched else [],
             "resets": {"g5": "", "gw": "", "c5": "", "cw": ""},
         }
+        if acct_id:
+            rec["accountId"] = acct_id
+        if plan:
+            rec["plan"] = plan
     else:
+        meta = (wins or {}).get("__meta__") or {}
+        acct_id = str(meta.get("accountId") or "").strip()
+        plan = str(meta.get("plan") or "").strip()
+        if acct_id:
+            record_account_seen(
+                acct_id,
+                account_label=meta.get("accountLabel") or "",
+                plan=plan,
+                plan_name=meta.get("planName") or "",
+                billing_mode=meta.get("billingMode") or "subscription",
+                now_ts=now_ts,
+            )
+            maybe_auto_claim_legacy_account(
+                acct_id,
+                wins,
+                plan=plan,
+                plan_name=meta.get("planName") or "",
+                monitor_log=MONITOR_LOG,
+                ledger_path=LEDGER_PATH,
+                accounts_path=ACCOUNTS_PATH,
+                now_ts=now_ts,
+            )
+        eff_aid = acct_id or LEGACY_ACCOUNT_ID
+
         g5 = (wins.get("gemini_5h") or {}).get("used", 0.0)
         gw = (wins.get("gemini_weekly") or {}).get("used", 0.0)
         c5 = (wins.get("claude_gpt_5h") or {}).get("used", 0.0)
@@ -195,13 +281,15 @@ def run_tick():
         extra_pools = {
             k: {"used": v["used"], "resetsAt": v.get("resetsAt", "")}
             for k, v in wins.items()
-            if k not in core_keys
+            if k not in core_keys and not str(k).startswith("__") and isinstance(v, dict) and "used" in v
         }
 
-        prev = read_last_ok_record()
+        last_any = read_last_ok_record(monitor_log=MONITOR_LOG, account_id=None)
+        prev = read_last_ok_record(monitor_log=MONITOR_LOG, account_id=eff_aid)
+        account_switched = bool(last_any is not None and row_account_id(last_any) != eff_aid)
         dg5 = dgw = dc5 = dcw = 0.0
-        events = []
-        changed = False
+        events = ["account_switch"] if account_switched else []
+        changed = account_switched
 
         if prev is not None:
             p_resets = prev.get("resets") or {}
@@ -216,9 +304,12 @@ def run_tick():
             if any((not p_resets.get(k)) and vals_prev[k] < 1.0 and resets[k] for k in ("g5", "gw", "c5", "cw")):
                 try:
                     recent_ok_tail = [
-                        r for r in load_monitor_rows()[-25:]
-                        if isinstance(r, dict) and r.get("ok") and is_valid_ok_record(r)
-                    ]
+                        r for r in load_monitor_rows()
+                        if isinstance(r, dict)
+                        and r.get("ok")
+                        and is_valid_ok_record(r)
+                        and row_account_id(r) == eff_aid
+                    ][-25:]
                 except Exception:
                     recent_ok_tail = []
 
@@ -252,8 +343,10 @@ def run_tick():
                     and cur_r_ep < prev_r_ep - 120.0
                 )
                 is_empty_reset = bool(
-                    vals_prev[k] > 3.0
-                    and vals_cur[k] < 1.0
+                    (
+                        (vals_prev[k] > 3.0 and vals_cur[k] < 1.0)
+                        or (vals_prev[k] > 0.1 and vals_cur[k] < 1e-4)
+                    )
                     and p_resets.get(k)
                     and not resets[k]
                 )
@@ -297,6 +390,10 @@ def run_tick():
             "events": events,
             "resets": resets,
         }
+        if acct_id:
+            rec["accountId"] = acct_id
+        if plan:
+            rec["plan"] = plan
         if extra_pools:
             rec["extraPools"] = extra_pools
 
@@ -615,28 +712,36 @@ def _is_phantom_reset_candidate(ok_rows, idx, pk, cur_ep, max_ep, lookahead=20):
     return False
 
 
-def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
-    """
-    Build a multi-pass denoised, cross-day continuous monitor timeline over valid `ok=True` rows:
-      - Filters stale pre-reset replica reads whose `resetsAt` jumped backward (> 120s).
-      - Segments each pool (`g5`, `gw`, `c5`, `cw`) into genuine quota reset windows.
-      - Pass 1: repairs isolated 1-2 tick downward stale-replica dips within each window.
-      - Pass 1.5: pairs Gemini `(g5, gw)` pre-reservation opens with delayed rollbacks via
-        `inv = gw - ratio * g5` so settled real spend is restored to its true origin tick.
-      - Pass 2 & 3: applies suffix minimum and active-aware anchor alignment within each window.
-    """
-    ok_rows = [
-        r
-        for r in rows
-        if isinstance(r, dict)
-        and r.get("ok")
-        and r.get("billingMode") != "paygo"
-        and is_valid_ok_record(r)
-    ]
+def filter_monitor_rows_by_account(rows, account_id=None):
+    """Filter monitor rows to `account_id`, preserving adjacent ok=False outage ticks."""
+    if not account_id or account_id == "all":
+        return list(rows or [])
+    legacy_alias = get_legacy_account_alias()
+    out = []
+    last_ok_aid = None
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        if r.get("ok") is True and is_valid_ok_record(r):
+            aid = row_account_id(r, legacy_alias=legacy_alias)
+            last_ok_aid = aid
+            if aid == account_id:
+                out.append(r)
+        elif last_ok_aid == account_id:
+            out.append(r)
+    return out
+
+
+def _clean_single_account_timeline(ok_rows, five_h_to_weekly=0.25, legacy_alias=None):
+    """Run the 3-pass denoiser strictly over valid `ok=True` rows belonging to one account."""
     if not ok_rows:
         return []
 
+    if legacy_alias is None:
+        legacy_alias = get_legacy_account_alias()
     n_rows = len(ok_rows)
+    row_ts_list = [_row_ts(r) for r in ok_rows]
+    ep_cache = {}
     pool_keys = ("g5", "gw", "c5", "cw")
     per_pool_data = {pk: [None] * n_rows for pk in pool_keys}
     win_data = {}
@@ -648,10 +753,18 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
         retired_ep = None
         kept = []  # (row_idx, ts, val, reset_ep, raw_reset_flag, res_s)
         prev_raw_v = None
+        reset_tag = f"reset:{pk}"
 
         for idx, r in enumerate(ok_rows):
-            res_s = (r.get("resets") or {}).get(pk) or ""
-            ep = parse_iso_epoch(res_s) if res_s else None
+            res_dict = r.get("resets")
+            res_s = (res_dict.get(pk) or "") if res_dict else ""
+            if res_s:
+                ep = ep_cache.get(res_s)
+                if ep is None and res_s not in ep_cache:
+                    ep = parse_iso_epoch(res_s)
+                    ep_cache[res_s] = ep
+            else:
+                ep = None
             cur_v = float(r.get(pk) or 0.0)
             if ep is not None:
                 if (max_ep is not None and ep < max_ep - 120.0) or (
@@ -666,14 +779,24 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                 if retired_ep is not None and ep > retired_ep + 120.0:
                     retired_ep = None
             else:
-                if prev_raw_v is not None and prev_raw_v > 3.0 and cur_v < 1.0 and max_ep is not None:
+                is_empty_drop = prev_raw_v is not None and (
+                    (prev_raw_v > 3.0 and cur_v < 1.0)
+                    or (prev_raw_v > 0.1 and cur_v < 1e-4)
+                )
+                if is_empty_drop and max_ep is not None:
                     if _is_phantom_reset_candidate(ok_rows, idx, pk, None, max_ep):
                         continue
                     retired_ep = max_ep
 
-            ev = [str(e) for e in (r.get("events") or [])]
-            ev_reset = (f"reset:{pk}" in ev) and (cur_v > 1e-6 or (prev_raw_v is not None and prev_raw_v > 1e-6))
-            kept.append((idx, _row_ts(r), cur_v, ep, ev_reset, res_s))
+            raw_evs = r.get("events")
+            if raw_evs:
+                ev_reset = (
+                    (reset_tag in raw_evs or any(str(e) == reset_tag for e in raw_evs))
+                    and (cur_v > 1e-6 or (prev_raw_v is not None and prev_raw_v > 1e-6))
+                )
+            else:
+                ev_reset = False
+            kept.append((idx, row_ts_list[idx], cur_v, ep, ev_reset, res_s))
             prev_raw_v = cur_v
 
         if not kept:
@@ -694,6 +817,7 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
                         is_win_reset = True
                 elif ep is None and prev_v is not None and (
                     (prev_v > 3.0 and v < 1.0)
+                    or (prev_ep is not None and prev_v > 0.1 and v < 1e-4)
                     or (pk in ("g5", "c5") and ev_reset and prev_v > 0.1 and v < 0.1)
                 ):
                     if prev_v > 3.0 and v < 1.0:
@@ -852,10 +976,13 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
 
     timeline = []
     for idx, r in enumerate(ok_rows):
-        ts_val = _row_ts(r)
+        ts_val = row_ts_list[idx]
         idle_s = r.get("idleSec")
         is_pure_idle = _is_row_pure_idle(r)
-        g5_t, gw_t, c5_t, cw_t = (per_pool_data[pk][idx] for pk in pool_keys)
+        g5_t = per_pool_data["g5"][idx]
+        gw_t = per_pool_data["gw"][idx]
+        c5_t = per_pool_data["c5"][idx]
+        cw_t = per_pool_data["cw"][idx]
         max_gap = max(g5_t[2], gw_t[2], c5_t[2], cw_t[2])
         clean_resets = dict(r.get("resets") or {})
         clean_resets["g5"] = g5_t[5]
@@ -866,6 +993,7 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
             {
                 "ts": ts_val,
                 "iso": r.get("iso") or "",
+                "accountId": row_account_id(r, legacy_alias=legacy_alias),
                 "g5": round(g5_t[0], 6),
                 "gw": round(gw_t[0], 6),
                 "c5": round(c5_t[0], 6),
@@ -918,20 +1046,116 @@ def clean_monitor_timeline(rows, five_h_to_weekly=0.25):
     return timeline
 
 
-def summarize_clean_rows(raw_rows, full_timeline, since_ts=None, until_ts=None):
-    """Aggregate attribution totals, resets, and corrections from a pre-cleaned timeline."""
-    ok_rows = [r for r in raw_rows if isinstance(r, dict) and r.get("ok") and is_valid_ok_record(r)]
-    chg_rows = [r for r in ok_rows if is_monitor_change_row(r)]
-    rollbacks = [r for r in ok_rows if any(str(e).startswith("rollback:") for e in (r.get("events") or []))]
+def clean_monitor_timeline(rows, five_h_to_weekly=0.25, account_id=None):
+    """
+    Build a multi-pass denoised, cross-day continuous monitor timeline over valid `ok=True` rows,
+    strictly partitioned per `accountId` so accounts with earlier/different resets never drop or
+    corrupt each other.
+    """
+    legacy_alias = get_legacy_account_alias()
+    ok_rows = [
+        r
+        for r in rows
+        if isinstance(r, dict)
+        and r.get("ok")
+        and r.get("billingMode") != "paygo"
+        and is_valid_ok_record(r)
+        and (not account_id or account_id == "all" or row_account_id(r, legacy_alias=legacy_alias) == account_id)
+    ]
+    if not ok_rows:
+        return []
 
-    sliced = []
-    for item in full_timeline or []:
-        t = item["ts"]
-        if since_ts is not None and t < float(since_ts):
-            continue
-        if until_ts is not None and t >= float(until_ts):
-            continue
-        sliced.append(item)
+    aids = {row_account_id(r, legacy_alias=legacy_alias) for r in ok_rows}
+    if len(aids) <= 1:
+        return _clean_single_account_timeline(ok_rows, five_h_to_weekly=five_h_to_weekly, legacy_alias=legacy_alias)
+
+    grouped = {}
+    for r in ok_rows:
+        grouped.setdefault(row_account_id(r, legacy_alias=legacy_alias), []).append(r)
+    merged = []
+    for sub_rows in grouped.values():
+        merged.extend(_clean_single_account_timeline(sub_rows, five_h_to_weekly=five_h_to_weekly, legacy_alias=legacy_alias))
+    merged.sort(key=lambda x: float(x.get("ts") or 0.0))
+    return merged
+
+
+def _slice_timeline_by_ts(full_timeline, since_ts=None, until_ts=None):
+    """Slice a chronologically ordered timeline by `[since_ts, until_ts)` using O(log N) bounds."""
+    if not full_timeline:
+        return []
+    if since_ts is None and until_ts is None:
+        return list(full_timeline)
+    n = len(full_timeline)
+    lo_bound = float(since_ts) if since_ts is not None else None
+    hi_bound = float(until_ts) if until_ts is not None else None
+    if n < 64:
+        return [
+            item
+            for item in full_timeline
+            if (lo_bound is None or item["ts"] >= lo_bound)
+            and (hi_bound is None or item["ts"] < hi_bound)
+        ]
+    start = 0
+    if lo_bound is not None:
+        lo, hi = 0, n
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if full_timeline[mid]["ts"] < lo_bound:
+                lo = mid + 1
+            else:
+                hi = mid
+        start = lo
+    end = n
+    if hi_bound is not None:
+        lo, hi = start, n
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if full_timeline[mid]["ts"] < hi_bound:
+                lo = mid + 1
+            else:
+                hi = mid
+        end = lo
+    return full_timeline[start:end]
+
+
+def summarize_clean_rows(raw_rows, full_timeline, since_ts=None, until_ts=None, include_raw_lists=True):
+    """Aggregate attribution totals, resets, and corrections from a pre-cleaned timeline."""
+    ok_rows = []
+    chg_rows = []
+    rollbacks = []
+    if include_raw_lists and raw_rows:
+        for r in raw_rows:
+            if not isinstance(r, dict) or not r.get("ok") or not is_valid_ok_record(r):
+                continue
+            ok_rows.append(r)
+            if (
+                abs(float(r.get("dg5") or 0.0)) > 1e-6
+                or abs(float(r.get("dgw") or 0.0)) > 1e-6
+                or abs(float(r.get("dc5") or 0.0)) > 1e-6
+                or abs(float(r.get("dcw") or 0.0)) > 1e-6
+            ):
+                chg_rows.append(r)
+                evs = r.get("events")
+                if evs and any(str(e).startswith("rollback:") for e in evs):
+                    rollbacks.append(r)
+            else:
+                evs = r.get("events")
+                if evs:
+                    has_rb = False
+                    has_rst_chg = False
+                    for e in evs:
+                        es = str(e)
+                        if es.startswith("rollback:"):
+                            has_rb = True
+                        elif es.startswith("reset:") and ":" in es:
+                            if float(r.get(es.split(":", 1)[1]) or 0.0) > 1e-6:
+                                has_rst_chg = True
+                    if has_rst_chg:
+                        chg_rows.append(r)
+                    if has_rb:
+                        rollbacks.append(r)
+
+    sliced = _slice_timeline_by_ts(full_timeline, since_ts=since_ts, until_ts=until_ts)
 
     reset_counts = {"g5": 0, "gw": 0, "c5": 0, "cw": 0}
     pool_up = {"g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0}
@@ -1041,9 +1265,10 @@ def fmt_signed(val):
     return f"{v:+9.4f}%"
 
 
-def print_status_and_log(recent_n=20, changes_only=False):
+def print_status_and_log(recent_n=20, changes_only=False, account_id=None):
     sc_info = read_sidecar_state()
-    rows = load_monitor_rows()
+    raw_rows = load_monitor_rows()
+    rows = filter_monitor_rows_by_account(raw_rows, account_id=account_id)
     summary = summarize_monitor_rows(rows)
     ok_rows = summary["ok_rows"]
     chg_rows = summary["chg_rows"]
@@ -1057,11 +1282,12 @@ def print_status_and_log(recent_n=20, changes_only=False):
         if sc_info
         else "未启动 OFF"
     )
+    acct_tag = f" | 账号: {account_id}" if (account_id and account_id != "all") else ""
     off_suffix = (
-        f" | 离线休眠 Gem+{off_gw:.4f}% / C/G+{off_cw:.4f}%" if (off_gw + off_cw) > 1e-6 else ""
+        f" | 离线时 Gem+{off_gw:.4f}% / C/G+{off_cw:.4f}%" if (off_gw + off_cw) > 1e-6 else ""
     )
     print(
-        f"=== 每分钟独立额度监控 ({mode_str}) ===\n"
+        f"=== 每分钟独立额度监控 ({mode_str}{acct_tag}) ===\n"
         f"日志文件: {MONITOR_LOG}\n"
         f"累计采样: 共 {len(rows)} 分钟 (有效 {len(ok_rows)} 条 | 水位变动 {len(chg_rows)} 分钟 | 捕获服务端回退 {len(rollbacks)} 次)\n"
         f"归因统计(已去噪): 本机活跃 Gemini周+{summary['active_gw_up']:.4f}% | "

@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.4.0 (2026-12-20)
+
+### Added
+- **Multi-Account Quota Isolation & Non-Destructive Legacy Claiming (`src/paths.py`, `src/common.py`, `src/agy_monitor.py`, `src/hook.py`, `src/agy_usage.py`, `src/dashboard_data.py`, `src/session_telemetry.py`, `src/sidecar_daemon.py`, `src/dashboard_ui.py`)**:
+  - Derives stable anonymized account IDs (`acct_<sha256[:12]>`) and masked labels (`mask_email()`) from `GetUserStatus`, storing non-sensitive registry metadata in `accounts.json` (zero raw emails or credentials written to disk).
+  - Strictly partitions monitor timelines, ledger anomaly annotations, model-rate calibration, per-account cold-start presets (`accountPresets`), session telemetry trees, and bounded L1 runtime caches by `accountId`, and marks mid-turn account switches (`status="account_switch"`) cleanly in hooks.
+  - Added non-destructive, reversible `legacyAccountId` binding so pre-`v0.4.0` untagged logs seamlessly continue under the matching account via automatic pool-reset fingerprint verification (`maybe_auto_claim_legacy_account()`), alongside manual CLI (`--accounts`, `--account`, `--claim-legacy`, `--unclaim-legacy`) and Web UI account switcher / historical archive controls.
+- **Fast Two-Phase Overview Rendering & Sidecar Warm Cache (`src/sidecar_daemon.py`, `src/dashboard_data.py`, `src/dashboard_ui.py`)**:
+  - Added `POST /api/overview` (`build_overview_fast_payload()`): Sidecar refreshes the in-memory Overview cache (`warm_overview_cache()`) right after each 60s background tick using the already-fetched live snapshot, allowing the Overview tab to paint immediately from warm cache (or from an O(1) `accounts.json` + `monitor.jsonl` tail seek on cold boot) while `POST /api/dashboard` hydrates fresh live readings and secondary tabs in the background.
+  - Switched frontend rendering to lazy per-tab updates with request sequence guards (`dashReqSeq`) and 20s live-snapshot reuse (`preferCachedLive`) when changing chart/ledger date ranges.
+- **Unified `24h | 7d | Custom` Ranges & Recognized Model Rates Table (`src/dashboard_data.py`, `src/dashboard_ui.py`, `src/session_telemetry.py`)**:
+  - Standardized time-window controls across **Trends & Split**, **My Usage**, and **Sessions** to `24h | 7d | Custom` with native date inputs, harmonized Sessions card/table styling, unified statistics on weekly quota `%`, and switched the Claude/GPT trend curve to orange.
+  - Added a **Recognized Model Rates** (`In / Cache / Out`) table in **Settings & Diagnostics** grouped by model family (collapsed by default when thinking tiers share the same rate, expanded with average when rates differ).
+
+### Improved & Fixed
+- **Backend Hot-Path & Incremental Log Loading (`src/agy_usage.py`, `src/agy_monitor.py`, `src/dashboard_data.py`)**:
+  - Added safe append-only incremental tail reads for `load_monitor_rows_cached()` and `load_raw_ledger_cached()` (validating inode, file header, and trailing newline with automatic full-reload fallback on rewrite/truncation).
+  - Replaced $O(N \cdot M)$ scans in `apply_local_token_correction()` Rule A and `summarize_clean_rows()` with binary search (`bisect`), changed `build_overlap_clusters()` to sorted early-exit ($O(N \log N)$), cached `parse_iso_epoch` inside `_clean_single_account_timeline()`, and eliminated duplicate `discover_accounts()` and `_build_external_bursts()` passes.
+- **Calibration, Telemetry & Offline Wording Fixes (`src/agy_usage.py`, `src/session_telemetry.py`, `src/dashboard_data.py`, `src/dashboard_ui.py`, `src/agy_monitor.py`)**:
+  - Fixed 3-part and `-tiered-` sibling matching in `resolve_model_rate()`, added a clean-`g5` Pass-2 fallback when `gw` carries a pre-reservation (automatically superseded by clean samples), restricted Rule B straddling turns to steps with `at > t_pre`, and applied ledger `stepModelMap` overrides on `CHECKPOINT` steps in `session_telemetry.py`.
+  - Displayed each non-active account's last recorded refresh timestamp (`Last updated MM-DD HH:MM:SS` / `上次更新 MM-DD HH:MM:SS`) in historical archive view, and unified sleep/offline terminology to `While offline` / `Offline` / `Back online` (`离线时` / `离线恢复`).
+
 ## v0.3.1 (2026-12-07)
 
 ### Fixed

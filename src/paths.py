@@ -40,6 +40,7 @@ LEDGER_PATH = os.path.join(DATA_DIR, "ledger.jsonl")
 MONITOR_LOG = os.path.join(DATA_DIR, "monitor.jsonl")
 SIDECAR_STATE_PATH = os.path.join(DATA_DIR, "sidecar_runtime.json")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+ACCOUNTS_PATH = os.path.join(DATA_DIR, "accounts.json")
 SESSION_CACHE_PATH = os.path.join(DATA_DIR, "session_telemetry_cache.json")
 
 def _infer_agy_data_root():
