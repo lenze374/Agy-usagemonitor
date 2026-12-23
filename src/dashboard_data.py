@@ -25,6 +25,7 @@ import agy_usage
 from common import (
     CANONICAL_POOL_ORDER,
     LEGACY_ACCOUNT_ID,
+    UNKNOWN_ACCOUNT_ID,
     detect_antigravity_app_version,
     fetch_quota_best,
     get_legacy_account_alias,
@@ -590,15 +591,13 @@ def _build_attribution_buckets(
         b = bmap.get(key_fn(end_dt))
         if not b:
             continue
-        est_v = agy_usage.row_theoretical_weekly(
+        pool_est = agy_usage.row_theoretical_weekly_by_pool(
             r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
         )
-        if est_v is None:
-            continue
-        if agy_usage.is_third_party_model(r.get("model")):
-            b["cwLocal"] += est_v
-        else:
-            b["gwLocal"] += est_v
+        if pool_est["hasGem"] and pool_est["gemini"] is not None:
+            b["gwLocal"] += pool_est["gemini"]
+        if pool_est["hasCg"] and pool_est["claude_gpt"] is not None:
+            b["cwLocal"] += pool_est["claude_gpt"]
 
     n_clean = len(clean_rows or [])
     for idx, c in enumerate(clean_rows or []):
@@ -613,7 +612,7 @@ def _build_attribution_buckets(
                 b["gwExtOffline"] += float(c["dgw_offline"] or 0.0)
                 active_plus_idle = float(c["dgw_active"] or 0.0) + float(c["dgw_idle_on"] or 0.0)
                 b["gwMonActiveIdle"] += active_plus_idle
-            elif c["pool_gaps"]["gw"] > 300.0 and c["idle"]:
+            elif agy_monitor.is_offline_gap_tick(c, pool_key="gw"):
                 b["gwExtOffline"] += c["dgw"]
             else:
                 distributed = False
@@ -651,8 +650,25 @@ def _build_attribution_buckets(
                 if not distributed:
                     b["gwMonActiveIdle"] += c["dgw"]
         if c["dcw"] > 0:
-            if c["pool_gaps"]["cw"] > 300.0 and c["idle"]:
-                b["cwExtOffline"] += c["dcw"]
+            if agy_monitor.is_offline_gap_tick(c, pool_key="cw"):
+                pg_cw = float((c.get("pool_gaps") or {}).get("cw") or 0.0)
+                cur_ts = float(c.get("ts") or 0.0)
+                cw_loc_gap = (
+                    agy_usage.local_weekly_in_range(
+                        ledger_rows,
+                        weekly_rates,
+                        cur_ts - pg_cw,
+                        cur_ts,
+                        pool="claude_gpt",
+                        rate_preset=rate_preset,
+                        rate_schedules=rate_schedules,
+                    )
+                    if pg_cw > 0.0
+                    else 0.0
+                )
+                loc_part = min(c["dcw"], max(0.0, cw_loc_gap))
+                b["cwMonActiveIdle"] += loc_part
+                b["cwExtOffline"] += max(0.0, c["dcw"] - loc_part)
             else:
                 b["cwMonActiveIdle"] += c["dcw"]
 
@@ -709,15 +725,39 @@ def _build_external_bursts(
         e_ep = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or s_ep)
         if e_ep <= 0:
             continue
-        if agy_usage.is_third_party_model(r.get("model")):
-            cg_intervals.append((s_ep - 60.0, e_ep + 120.0))
-        else:
-            est = agy_usage.row_theoretical_weekly(
-                r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
-            )
+        pool_est = agy_usage.row_theoretical_weekly_by_pool(
+            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        )
+        if pool_est["hasCg"]:
+            hook_m = str(r.get("model") or "auto").strip()
+            cg_step_ts = []
+            for st in (r.get("tokenSteps") or []):
+                if not isinstance(st, dict):
+                    continue
+                sm = str(st.get("model") or hook_m or "auto").strip()
+                if agy_usage.is_third_party_model(sm):
+                    at_ep = parse_iso_epoch(st.get("at"))
+                    if at_ep is not None:
+                        cg_step_ts.append(float(at_ep))
+            if cg_step_ts:
+                cg_intervals.append((min(cg_step_ts) - 60.0, max(cg_step_ts) + 120.0))
+            else:
+                cg_intervals.append((s_ep - 60.0, e_ep + 120.0))
+        if pool_est["hasGem"]:
+            est = pool_est["gemini"]
             if est is None:
-                obs_v, _ = agy_usage.turn_measured_weekly_delta(r, five_h_to_weekly=five_h_to_w)
-                est = float(obs_v or 0.0)
+                if not pool_est["hasCg"]:
+                    obs_v, _ = agy_usage.turn_measured_weekly_delta(r, five_h_to_weekly=five_h_to_w)
+                    est = float(obs_v or 0.0)
+                else:
+                    gw_p = (r.get("pools") or {}).get("gemini_weekly") or {}
+                    g5_p = (r.get("pools") or {}).get("gemini_5h") or {}
+                    if gw_p.get("start") is not None and not gw_p.get("_false_reset"):
+                        est = max(0.0, float(gw_p.get("delta") or 0.0))
+                    elif g5_p.get("start") is not None and not g5_p.get("_false_reset"):
+                        est = max(0.0, float(g5_p.get("delta") or 0.0)) * five_h_to_w
+                    else:
+                        est = 0.0
             gem_turns.append((s_ep, e_ep, float(est)))
 
     def _has_local_cg(ts_val):
@@ -794,21 +834,26 @@ def _build_external_bursts(
     for idx, c in enumerate(clean_rows or []):
         conc_gw, conc_g5 = conc_map.get(idx, (0.0, 0.0))
         has_token_corr = "dgw_idle_on" in c
-        is_off_gem = bool(c["pool_gaps"]["gw"] > 300.0 and c["idle"])
+        is_off_gap_gw = agy_monitor.is_offline_gap_tick(c, pool_key="gw")
         if has_token_corr:
-            idle_gem_gw = float(c["dgw_offline"] if is_off_gem else c["dgw_idle_on"])
+            dgw_off = float(c.get("dgw_offline") or 0.0)
+            dgw_idle_on = float(c.get("dgw_idle_on") or 0.0)
+            is_off_gem = bool(dgw_off > 1e-4)
+            idle_gem_gw = dgw_off if is_off_gem else dgw_idle_on
             idle_gem_g5 = (
                 float(c["dg5"]) * (idle_gem_gw / float(c["dgw"]))
                 if float(c.get("dgw") or 0.0) > 1e-6
-                else (float(c["dg5"]) if c["idle"] and idle_gem_gw > 1e-4 else 0.0)
+                else (float(c["dg5"]) if (c["idle"] or is_off_gem) and idle_gem_gw > 1e-4 else 0.0)
             )
-            is_idle_or_off_gem = (
-                idle_gem_gw > 1e-4 or (idle_gem_g5 > 0.01 and not c.get("token_corrected_gw"))
-            ) and (c["idle"] or is_off_gem)
+            is_idle_or_off_gem = is_off_gem or (
+                (idle_gem_gw > 1e-4 or (idle_gem_g5 > 0.01 and not c.get("token_corrected_gw")))
+                and bool(c["idle"])
+            )
         else:
+            is_off_gem = bool(is_off_gap_gw)
             idle_gem_gw = float(c["dgw"])
             idle_gem_g5 = float(c["dg5"])
-            is_idle_or_off_gem = (c["dgw"] > 1e-4 or c["dg5"] > 0.01) and (c["idle"] or is_off_gem)
+            is_idle_or_off_gem = (c["dgw"] > 1e-4 or c["dg5"] > 0.01) and (bool(c["idle"]) or is_off_gem)
 
         is_conc_gem = conc_gw > 1e-4
         gem_gw_add = idle_gem_gw if is_idle_or_off_gem else conc_gw
@@ -835,14 +880,29 @@ def _build_external_bursts(
                 is_idle_or_off_gem = False
 
         is_gem_ext = is_idle_or_off_gem or is_conc_gem
+        is_off_cg = agy_monitor.is_offline_gap_tick(c, pool_key="cw")
         is_cg_ext = (c["dcw"] > 1e-4 or c["dc5"] > 0.01) and (
-            c["idle"] or c["pool_gaps"]["cw"] > 300.0 or not _has_local_cg(c["ts"])
+            c["idle"] or is_off_cg or not _has_local_cg(c["ts"])
         )
+        cw_add = float(c["dcw"]) if is_cg_ext else 0.0
+        if is_cg_ext and is_off_cg and c["dcw"] > 1e-4:
+            pg_cw = float((c.get("pool_gaps") or {}).get("cw") or 0.0)
+            if pg_cw > 0.0:
+                cw_loc_gap = agy_usage.local_weekly_in_range(
+                    ledger_rows,
+                    weekly_rates,
+                    float(c.get("ts") or 0.0) - pg_cw,
+                    float(c.get("ts") or 0.0),
+                    pool="claude_gpt",
+                    rate_preset=rate_preset,
+                    rate_schedules=rate_schedules,
+                )
+                cw_add = max(0.0, float(c["dcw"]) - max(0.0, cw_loc_gap))
+                if cw_add <= 1e-4:
+                    is_cg_ext = False
         if not (is_gem_ext or is_cg_ext):
             continue
-        is_off = (is_idle_or_off_gem and is_off_gem) or (
-            is_cg_ext and c["pool_gaps"]["cw"] > 300.0
-        )
+        is_off = (is_idle_or_off_gem and is_off_gem) or (is_cg_ext and is_off_cg)
         events.append(
             (
                 c,
@@ -854,12 +914,28 @@ def _build_external_bursts(
                 gem_gw_add,
                 gem_g5_add,
                 conc_gw,
+                cw_add,
+                is_off_gem,
+                is_off_cg,
             )
         )
 
     bursts = []
     cur = None
-    for c, is_gem, is_cg, is_off, is_conc, is_idle_on, gem_gw_add, gem_g5_add, conc_gw in events:
+    for (
+        c,
+        is_gem,
+        is_cg,
+        is_off,
+        is_conc,
+        is_idle_on,
+        gem_gw_add,
+        gem_g5_add,
+        conc_gw,
+        cw_add,
+        ev_off_gem,
+        ev_off_cg,
+    ) in events:
         kind = "offline" if is_off else "online"
         if (
             cur is not None
@@ -871,7 +947,7 @@ def _build_external_bursts(
             cur["endIso"] = (c["iso"] or "")[:19].replace("T", " ")
             cur["gwDelta"] += gem_gw_add
             cur["g5Delta"] += gem_g5_add
-            cur["cwDelta"] += c["dcw"] if is_cg else 0.0
+            cur["cwDelta"] += cw_add
             cur["concurrentGwDelta"] += conc_gw
             cur["tickCount"] += 1
             if is_gem:
@@ -885,10 +961,25 @@ def _build_external_bursts(
         else:
             if cur is not None:
                 bursts.append(cur)
-            start_ts = c["ts"] - c["gap_sec"] if is_off and c["gap_sec"] > 0 else c["ts"]
+            if is_off:
+                pg = c.get("pool_gaps") or {}
+                gaps_cand = []
+                if is_gem and ev_off_gem:
+                    gaps_cand.append(float(pg.get("gw") or 0.0))
+                if is_cg and ev_off_cg:
+                    gaps_cand.append(float(pg.get("cw") or 0.0))
+                off_gap = (
+                    max(gaps_cand)
+                    if any(g > 0.0 for g in gaps_cand)
+                    else float(c.get("gap_sec") or 0.0)
+                )
+                start_ts = c["ts"] - off_gap if off_gap > 0.0 else c["ts"]
+            else:
+                off_gap = 0.0
+                start_ts = c["ts"]
             start_iso = (
                 datetime.fromtimestamp(start_ts).strftime("%Y-%m-%d %H:%M:%S")
-                if is_off and c["gap_sec"] > 0
+                if is_off and off_gap > 0.0
                 else (c["iso"] or "")[:19].replace("T", " ")
             )
             cur = {
@@ -903,7 +994,7 @@ def _build_external_bursts(
                 "hasIdleOnline": bool(is_idle_on),
                 "gwDelta": gem_gw_add,
                 "g5Delta": gem_g5_add,
-                "cwDelta": c["dcw"] if is_cg else 0.0,
+                "cwDelta": cw_add,
                 "concurrentGwDelta": conc_gw,
                 "tickCount": 1,
             }
@@ -1228,7 +1319,7 @@ def _build_quick_accounts_from_registry(live_snap_hint=None, accounts_path=ACCOU
         if not isinstance(info, dict):
             continue
         aid_s = str(aid or "").strip()
-        if not aid_s:
+        if not aid_s or aid_s == UNKNOWN_ACCOUNT_ID:
             continue
         seen.add(aid_s)
         is_live = bool(live_aid and aid_s == live_aid)
@@ -1800,24 +1891,22 @@ def build_dashboard_payload(
             continue
         live_convs_wk.add(lr.get("conversationUuid") or lr.get("conversationId") or "")
         live_steps_wk += int((lr.get("tokens") or {}).get("billedSteps") or 0)
-        est_v = agy_usage.row_theoretical_weekly(
+        pool_est = agy_usage.row_theoretical_weekly_by_pool(
             lr, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
         )
-        if est_v is not None:
-            if agy_usage.is_third_party_model(lr.get("model")):
-                live_est_cw += float(est_v)
-            else:
-                live_est_gw += float(est_v)
+        if pool_est["hasGem"] and pool_est["gemini"] is not None:
+            live_est_gw += float(pool_est["gemini"])
+        if pool_est["hasCg"] and pool_est["claude_gpt"] is not None:
+            live_est_cw += float(pool_est["claude_gpt"])
 
     uncal_tok_win = 0
     for ar in attr_rows:
         if ar.get("status") == "long_gap" or float(ar.get("ts") or 0.0) < cutoff_ts:
             continue
-        est_v, _, _ = agy_usage.row_theoretical_weekly_info(
+        pool_est = agy_usage.row_theoretical_weekly_by_pool(
             ar, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
         )
-        if est_v is None:
-            uncal_tok_win += int((ar.get("tokens") or {}).get("total") or 0)
+        uncal_tok_win += int(pool_est.get("uncalibratedTok") or 0)
 
     live_overlay = {
         "turns": len(live_convs_wk),
@@ -2279,24 +2368,36 @@ def perform_action(action, params=None):
         new_val = (not cur) if target is None else bool(target)
         buf = io.StringIO()
         with redirect_stdout(buf):
-            agy_usage.set_hook_enabled(new_val, HOOKS_JSON_PATH)
+            ok = bool(agy_usage.set_hook_enabled(new_val, HOOKS_JSON_PATH))
+        msg = buf.getvalue().strip() or (
+            ("Enabled (ON)" if new_val else "Paused (OFF)") if ok else "Failed to update hook configuration"
+        )
+        if not ok:
+            return {
+                "ok": False,
+                "action": action,
+                "hookEnabled": agy_usage.get_hook_enabled(HOOKS_JSON_PATH),
+                "error": "hook_toggle_failed",
+                "message": msg,
+            }
         return {
             "ok": True,
             "action": action,
             "hookEnabled": agy_usage.get_hook_enabled(HOOKS_JSON_PATH),
-            "message": buf.getvalue().strip() or ("Enabled (ON)" if new_val else "Paused (OFF)"),
+            "message": msg,
         }
     if action == "claim_legacy":
         mon_raw = _load_monitor_rows_cached(MONITOR_LOG)
         led_raw = agy_usage.load_raw_ledger_cached(LEDGER_PATH)
         live_snap_cl, _ = fetch_quota_best(timeout_sec=2.0)
         req_aid = None if (not account_id or account_id.lower() in ("auto", LEGACY_ACCOUNT_ID)) else account_id
-        target_aid = agy_usage.resolve_active_account_id(
-            requested_account_id=req_aid, mon_rows=mon_raw, ledger_rows=led_raw, live_snap=live_snap_cl
+        target_aid, err_cl = agy_usage.resolve_existing_real_account(
+            req_aid, mon_rows=mon_raw, ledger_rows=led_raw, live_snap=live_snap_cl, accounts_path=ACCOUNTS_PATH
         )
-        if not target_aid or target_aid == LEGACY_ACCOUNT_ID:
-            return {"ok": False, "error": "no_real_account_for_legacy_claim"}
-        set_legacy_account_alias(target_aid, path=ACCOUNTS_PATH, disable_auto_claim=False)
+        if err_cl or not target_aid:
+            return {"ok": False, "error": err_cl or "no_real_account_for_legacy_claim"}
+        if not set_legacy_account_alias(target_aid, path=ACCOUNTS_PATH, disable_auto_claim=False):
+            return {"ok": False, "error": "accounts_write_failed"}
         _clear_caches()
         return {
             "ok": True,
@@ -2305,7 +2406,8 @@ def perform_action(action, params=None):
             "message": f"Legacy history linked to {target_aid}",
         }
     if action == "unclaim_legacy":
-        set_legacy_account_alias("", path=ACCOUNTS_PATH, disable_auto_claim=True)
+        if not set_legacy_account_alias("", path=ACCOUNTS_PATH, disable_auto_claim=True):
+            return {"ok": False, "error": "accounts_write_failed"}
         _clear_caches()
         return {
             "ok": True,

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.4.1 (2026-12-23)
+
+### Fixed
+- **Cross-Pool Mixed-Turn Per-Step Attribution (#8) (`src/agy_usage.py`, `src/dashboard_data.py`, `tests/test_usage_monitor.py`)**:
+  - Split multi-step turns containing both Gemini and Claude/GPT models per step by quota pool (`_row_has_pool()`, `row_theoretical_weekly_by_pool()`, `row_pool_theoretical_weekly()`) instead of routing the entire turn by its final `Stop` model, preventing an uncalibrated model in one pool from zeroing out the other pool or misattributing cross-pool spend.
+  - Updated `summarize_period()`, `_compute_pool_active_and_span()`, `local_weekly_in_range()` (tightening `s_ep > t_start` for exact conservation across arbitrary splits), `apply_local_token_correction()`, Pass-2 residual calibration (same-pool filtering), CLI and dashboard `live_overlay`, `_build_attribution_buckets()`, and `_build_external_bursts()` (per-pool step intervals plus suppressing zero-`cwDelta` offline Claude/GPT burst rows).
+- **Offline / Account-Switch Gap Attribution & Fixed-Window `24h` Trend Chart (`src/agy_monitor.py`, `src/agy_usage.py`, `src/dashboard_data.py`, `src/dashboard_ui.py`, `tests/test_dashboard_24h_ui.py`)**:
+  - Added shared `is_offline_gap_tick()` and `local_weekly_in_range()` helpers so `>300s` offline or account-switch return gaps split `dgw_active` vs `dgw_offline` using same-account local token usage instead of misclassifying the gap as `monActive` / `externalConcurrent` when another account was recently active; aligned `summarize_clean_rows()`, `_build_attribution_buckets()`, and `_build_external_bursts()`.
+  - Anchored `renderLineChart()` to the full `windowRange` (`[tMin, tMax]`) for `24h` / `7d` / `Custom` windows, added leading, internal-gap, and trailing offline hatch bands (`data-offline-band="leading|gap|trailing"`), distributed X-axis ticks uniformly by timestamp, and added single-point rendering plus zero-width hover guards.
+- **Cache Concurrency, Backfill Merge, Account Sentinel & Parsing Hardening (`src/common.py`, `src/hook.py`, `src/agy_monitor.py`, `src/agy_usage.py`, `src/dashboard_data.py`)**:
+  - Hardened incremental JSONL caching against partial-line cold-read races with single-fd `fstat()` newline-bounded reads (`_load_jsonl_snapshot()`) and exact byte-delta validation (`_try_incremental_jsonl_append()`).
+  - Updated `run_backfill()` to compute per-row patches outside the lock, then reload and patch only unique matches under `LEDGER_PATH.lock` so concurrent hook appends are preserved.
+  - Added `UNKNOWN_ACCOUNT_ID = "__unknown__"` sentinel for `GetUserStatus` timeout ticks so transient RPC failures never alias into `legacyAccountId` or pollute account discovery.
+  - Added strict validation and explicit `bool` / `ok: False` error reporting for maintenance operations (`toggle_hook`, `claim_legacy`, `unclaim_legacy`, `resolve_existing_real_account()`).
+  - Guarded transcript per-line numeric token parsing (`step_index`, `input_tokens`, `cache_read_tokens`, `output_tokens`) against malformed `TypeError` / `ValueError` entries.
+
 ## v0.4.0 (2026-12-20)
 
 ### Added

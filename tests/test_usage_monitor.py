@@ -663,14 +663,14 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(len(chgs), 1)
         self.assertAlmostEqual(chgs[0]["dgw"], 0.10, places=4)
         self.assertIn("diagnostics", payload)
-        self.assertEqual(payload["diagnostics"]["version"], "0.4.0")
+        self.assertEqual(payload["diagnostics"]["version"], "0.4.1")
 
         # Verify in-memory summary generation writes zero files
         before_files = set(os.listdir(self.data_dir))
         for lang in ("zh-CN", "en"):
             res = self.dashboard_data.perform_action("export_summary", {"lang": lang})
             self.assertTrue(res["ok"])
-            self.assertIn("0.4.0", res["content"])
+            self.assertIn("0.4.1", res["content"])
         self.assertEqual(set(os.listdir(self.data_dir)), before_files)
 
         # Verify bilingual UI markers & zero host CSS regressions
@@ -731,9 +731,9 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(pkg["sha256Path"]))
         with zipfile.ZipFile(pkg["zipPath"], "r") as zf:
             names = set(zf.namelist())
-            self.assertIn("agy-usagemonitor-0.4.0/src/sidecar_daemon.py", names)
-            self.assertIn("agy-usagemonitor-0.4.0/scripts/manage.py", names)
-            self.assertIn("agy-usagemonitor-0.4.0/plugin/plugin.json", names)
+            self.assertIn("agy-usagemonitor-0.4.1/src/sidecar_daemon.py", names)
+            self.assertIn("agy-usagemonitor-0.4.1/scripts/manage.py", names)
+            self.assertIn("agy-usagemonitor-0.4.1/plugin/plugin.json", names)
 
         h = hashlib.sha256()
         with open(pkg["zipPath"], "rb") as f:
@@ -1313,7 +1313,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
             payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
             summary_txt = self.dashboard_data._render_in_memory_summary(lang="en")
 
-        self.assertEqual(payload["diagnostics"]["version"], "0.4.0")
+        self.assertEqual(payload["diagnostics"]["version"], "0.4.1")
         self.assertEqual(payload["cacheFilterVersion"], "9.9.9-test")
         c_row = next(m for m in payload["models"] if m["model"] == "claude-opus-5-5-high")
         self.assertEqual(c_row["pool"], "claude_gpt")
@@ -3428,6 +3428,666 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(ov_switched["partial"])
         self.assertEqual(ov_switched["account"]["selectedId"], aid_b)
         self.assertAlmostEqual(ov_switched["live"]["pools"]["gemini_weekly"]["used"], 3.0, places=3)
+
+    def test_account_switch_offline_gap_gemini_even_when_global_idle_false(self):
+        # Simulate returning to acct_a after a 16.4h gap while acct_b kept global idleSec=128.1 (idle=False).
+        t0 = datetime(2026, 12, 20, 18, 12, 59, tzinfo=timezone(timedelta(hours=8))).timestamp()
+        gap_s = 58909.3
+        t1 = t0 + gap_s
+        t2 = t1 + 60.0
+        rst_gw = "2026-12-27T00:00:00Z"
+        rst_g5_old = "2026-12-20T15:00:00Z"
+        rst_g5_new = "2026-12-21T07:34:48Z"
+        mon_rows = [
+            {
+                "ts": t0, "iso": datetime.fromtimestamp(t0, timezone(timedelta(hours=8))).isoformat(),
+                "ok": True, "accountId": "acct_a", "g5": 2.0, "gw": 5.6973, "c5": 0.0, "cw": 1.0,
+                "idleSec": 1200.0, "localActive": 0, "events": [],
+                "resets": {"g5": rst_g5_old, "gw": rst_gw, "c5": "", "cw": rst_gw},
+            },
+            {
+                "ts": t1, "iso": datetime.fromtimestamp(t1, timezone(timedelta(hours=8))).isoformat(),
+                "ok": True, "accountId": "acct_a", "g5": 4.0, "gw": 10.2900, "c5": 0.0, "cw": 1.0,
+                "idleSec": 128.1, "localActive": 0, "events": ["account_switch", "reset:g5"],
+                "resets": {"g5": rst_g5_new, "gw": rst_gw, "c5": "", "cw": rst_gw},
+            },
+            {
+                "ts": t2, "iso": datetime.fromtimestamp(t2, timezone(timedelta(hours=8))).isoformat(),
+                "ok": True, "accountId": "acct_a", "g5": 4.0, "gw": 10.2900, "c5": 0.0, "cw": 1.0,
+                "idleSec": 188.1, "localActive": 0, "events": [],
+                "resets": {"g5": rst_g5_new, "gw": rst_gw, "c5": "", "cw": rst_gw},
+            },
+        ]
+        tl = self.agy_monitor.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+        self.assertFalse(tl[1]["idle"])
+        self.assertTrue(tl[1]["offline_gap"])
+        self.assertTrue(self.agy_monitor.is_offline_gap_tick(tl[1], pool_key="gw"))
+
+        # 1. Pre-correction fallback in summarize_clean_rows classifies +4.5927% as offline.
+        sum_raw = self.agy_monitor.summarize_clean_rows(mon_rows, tl)
+        self.assertAlmostEqual(sum_raw["offline_gw_up"], 4.5927, places=4)
+        self.assertAlmostEqual(sum_raw["active_gw_up"], 0.0, places=4)
+
+        # 2. apply_local_token_correction keeps +4.5927% in dgw_offline (no local turns on acct_a).
+        corr, _meta = self.agy_usage.apply_local_token_correction(
+            tl, [], {"gemini-4-hydrogen-high": 1.0}, five_h_to_weekly=0.25
+        )
+        self.assertAlmostEqual(corr[1]["dgw_offline"], 4.5927, places=4)
+        self.assertAlmostEqual(corr[1]["dgw_idle_on"], 0.0, places=4)
+        self.assertAlmostEqual(corr[1]["dgw_active"], 0.0, places=4)
+
+        sum_corr = self.agy_monitor.summarize_clean_rows(mon_rows, corr)
+        rec = self.agy_usage.reconcile_shared_pools(
+            [], mon_rows, {}, datetime.fromtimestamp(t0),
+            mon_summary=sum_corr, five_h_to_weekly=0.25,
+        )["gemini"]
+        self.assertAlmostEqual(rec["monOffline"], 4.5927, places=4)
+        self.assertAlmostEqual(rec["externalConcurrent"], 0.0, places=4)
+        self.assertAlmostEqual(rec["monIdleOnline"], 0.0, places=4)
+        self.assertAlmostEqual(rec["externalTotal"], 4.5927, places=4)
+
+        # 3. _build_attribution_buckets puts +4.5927% into gwExtOffline.
+        win_end = datetime.fromtimestamp(t2)
+        win_start = datetime.fromtimestamp(t1 - 3600.0)
+        buckets = self.dashboard_data._build_attribution_buckets(
+            "24h", win_end, win_start, [], corr, {}
+        )
+        self.assertAlmostEqual(sum(b["gwExtOffline"] for b in buckets), 4.5927, places=4)
+        self.assertAlmostEqual(sum(b["gwExtOnline"] for b in buckets), 0.0, places=4)
+
+        # 4. _build_external_bursts emits offline burst (both corrected and fallback).
+        expected_start = datetime.fromtimestamp(t1 - gap_s).strftime("%Y-%m-%d %H:%M:%S")
+        for rows_in in (corr, tl):
+            bursts = self.dashboard_data._build_external_bursts(rows_in, [], {}, max_bursts=10)
+            self.assertEqual(len(bursts), 1)
+            self.assertEqual(bursts[0]["kind"], "offline")
+            self.assertEqual(bursts[0]["pool"], "gemini")
+            self.assertAlmostEqual(bursts[0]["gwDelta"], 4.5927, places=4)
+            self.assertEqual(bursts[0]["startIso"], expected_start)
+
+        # 5. End-to-end build_dashboard_payload + overview cache reflect offline classification.
+        self._write_jsonl_rows(self.paths.MONITOR_LOG, mon_rows)
+        self._write_jsonl_rows(self.paths.LEDGER_PATH, [])
+        with open(self.paths.ACCOUNTS_PATH, "w", encoding="utf-8") as f:
+            json.dump({
+                "accounts": {
+                    "acct_a": {
+                        "label": "a@ex.com", "plan": "g1-ultra-tier", "planName": "Google AI Ultra",
+                        "billingMode": "subscription", "lastSeenTs": t2,
+                        "lastSeenIso": datetime.fromtimestamp(t2, timezone(timedelta(hours=8))).isoformat(),
+                    }
+                }
+            }, f)
+        self.dashboard_data._clear_caches()
+        now_mock = datetime.fromtimestamp(t2)
+        with mock.patch.object(self.dashboard_data, "datetime") as dt_mock:
+            dt_mock.now.return_value = now_mock
+            dt_mock.fromtimestamp.side_effect = datetime.fromtimestamp
+            dt_mock.strptime.side_effect = datetime.strptime
+            dt_mock.fromisoformat.side_effect = datetime.fromisoformat
+            payload = self.dashboard_data.build_dashboard_payload(window="24h", live=False, account_id="acct_a")
+        wk_g = payload["reconciliation"]["week"]["gemini"]
+        self.assertAlmostEqual(wk_g["monOffline"], 4.5927, places=4)
+        self.assertAlmostEqual(wk_g["externalConcurrent"], 0.0, places=4)
+        b24 = payload["monitor"]["externalBursts24h"]
+        self.assertEqual(len(b24), 1)
+        self.assertEqual(b24[0]["kind"], "offline")
+        self.assertAlmostEqual(b24[0]["gwDelta"], 4.5927, places=4)
+        self.assertAlmostEqual(sum(b["gwExtOffline"] for b in payload["monitor"]["buckets"]), 4.5927, places=4)
+
+    def test_account_switch_offline_gap_claude_gpt_even_when_global_idle_false(self):
+        t0 = datetime(2026, 12, 20, 18, 0, 0, tzinfo=timezone(timedelta(hours=8))).timestamp()
+        gap_s = 7200.0
+        t1 = t0 + gap_s
+        rst_cw = "2026-12-27T00:00:00Z"
+        mon_rows = [
+            {
+                "ts": t0, "iso": datetime.fromtimestamp(t0, timezone(timedelta(hours=8))).isoformat(),
+                "ok": True, "accountId": "acct_a", "g5": 0.0, "gw": 1.0, "c5": 0.0, "cw": 3.0,
+                "idleSec": 900.0, "localActive": 0, "events": [],
+                "resets": {"g5": "", "gw": rst_cw, "c5": "", "cw": rst_cw},
+            },
+            {
+                "ts": t1, "iso": datetime.fromtimestamp(t1, timezone(timedelta(hours=8))).isoformat(),
+                "ok": True, "accountId": "acct_a", "g5": 0.0, "gw": 1.0, "c5": 2.0, "cw": 6.5,
+                "idleSec": 90.0, "localActive": 0, "events": ["account_switch"],
+                "resets": {"g5": "", "gw": rst_cw, "c5": "", "cw": rst_cw},
+            },
+        ]
+        tl = self.agy_monitor.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+        self.assertFalse(tl[1]["idle"])
+        self.assertTrue(self.agy_monitor.is_offline_gap_tick(tl[1], pool_key="cw"))
+
+        summary = self.agy_monitor.summarize_clean_rows(mon_rows, tl)
+        self.assertAlmostEqual(summary["offline_cw_up"], 3.5, places=4)
+        self.assertAlmostEqual(summary["active_cw_up"], 0.0, places=4)
+
+        rec_cg = self.agy_usage.reconcile_shared_pools(
+            [], mon_rows, {}, datetime.fromtimestamp(t0),
+            mon_summary=summary, five_h_to_weekly=0.25,
+        )["claude_gpt"]
+        self.assertAlmostEqual(rec_cg["monOffline"], 3.5, places=4)
+        self.assertAlmostEqual(rec_cg["externalConcurrent"], 0.0, places=4)
+
+        win_end = datetime.fromtimestamp(t1)
+        win_start = datetime.fromtimestamp(t1 - 10800.0)
+        buckets = self.dashboard_data._build_attribution_buckets(
+            "24h", win_end, win_start, [], tl, {}
+        )
+        self.assertAlmostEqual(sum(b["cwExtOffline"] for b in buckets), 3.5, places=4)
+        self.assertAlmostEqual(sum(b["cwExtOnline"] for b in buckets), 0.0, places=4)
+
+        bursts = self.dashboard_data._build_external_bursts(tl, [], {}, max_bursts=10)
+        self.assertEqual(len(bursts), 1)
+        self.assertEqual(bursts[0]["kind"], "offline")
+        self.assertEqual(bursts[0]["pool"], "claude_gpt")
+        self.assertAlmostEqual(bursts[0]["cwDelta"], 3.5, places=4)
+        self.assertEqual(
+            bursts[0]["startIso"],
+            datetime.fromtimestamp(t1 - gap_s).strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+    def test_offline_gap_splits_local_same_account_spend_and_offline_excess(self):
+        t0 = datetime(2026, 12, 21, 9, 0, 0, tzinfo=timezone(timedelta(hours=8))).timestamp()
+        t1 = t0 + 900.0  # 15m gap (>300s)
+        rst = "2026-12-28T00:00:00Z"
+        mon_rows = [
+            {
+                "ts": t0, "iso": datetime.fromtimestamp(t0, timezone(timedelta(hours=8))).isoformat(),
+                "ok": True, "accountId": "acct_a", "g5": 0.0, "gw": 10.0, "c5": 0.0, "cw": 2.0,
+                "idleSec": 10.0, "localActive": 0, "events": [],
+                "resets": {"g5": "", "gw": rst, "c5": "", "cw": rst},
+            },
+            {
+                "ts": t1, "iso": datetime.fromtimestamp(t1, timezone(timedelta(hours=8))).isoformat(),
+                "ok": True, "accountId": "acct_a", "g5": 0.0, "gw": 14.0, "c5": 0.0, "cw": 5.0,
+                "idleSec": 30.0, "localActive": 0, "events": [],
+                "resets": {"g5": "", "gw": rst, "c5": "", "cw": rst},
+            },
+        ]
+        # Same-account local turns inside (t0, t1]: Gemini = 1.2%, Claude/GPT = 1.0%.
+        rates = {"gemini-4-neon-xhigh": 1.2, "claude-4-sonnet": 1.0}
+        ledger_rows = [
+            {
+                "ts": t0 + 500.0, "startTs": t0 + 300.0,
+                "startIso": datetime.fromtimestamp(t0 + 300.0, timezone(timedelta(hours=8))).isoformat(),
+                "endIso": datetime.fromtimestamp(t0 + 500.0, timezone(timedelta(hours=8))).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "status": "ok", "accountId": "acct_a",
+                "tokens": {"input": 1000000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+            },
+            {
+                "ts": t0 + 600.0, "startTs": t0 + 400.0,
+                "startIso": datetime.fromtimestamp(t0 + 400.0, timezone(timedelta(hours=8))).isoformat(),
+                "endIso": datetime.fromtimestamp(t0 + 600.0, timezone(timedelta(hours=8))).isoformat(),
+                "model": "claude-4-sonnet",
+                "status": "ok", "accountId": "acct_a",
+                "tokens": {"input": 1000000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+            },
+        ]
+        tl = self.agy_monitor.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+        corr, _meta = self.agy_usage.apply_local_token_correction(
+            tl, ledger_rows, rates, five_h_to_weekly=0.25
+        )
+        # Gemini: dgw=4.0 -> local_in_gap=1.2 stays dgw_active, 2.8 goes to dgw_offline.
+        self.assertAlmostEqual(corr[1]["dgw_active"], 1.2, places=4)
+        self.assertAlmostEqual(corr[1]["dgw_idle_on"], 0.0, places=4)
+        self.assertAlmostEqual(corr[1]["dgw_offline"], 2.8, places=4)
+        self.assertAlmostEqual(
+            corr[1]["dgw_active"] + corr[1]["dgw_idle_on"] + corr[1]["dgw_offline"],
+            corr[1]["dgw"],
+            places=6,
+        )
+
+        # Buckets must not double-count local spend in either pool.
+        buckets = self.dashboard_data._build_attribution_buckets(
+            "24h", datetime.fromtimestamp(t1), datetime.fromtimestamp(t0 - 3600.0),
+            ledger_rows, corr, rates,
+        )
+        self.assertAlmostEqual(sum(b["gwLocal"] for b in buckets), 1.2, places=4)
+        self.assertAlmostEqual(sum(b["gwExtOffline"] for b in buckets), 2.8, places=4)
+        self.assertAlmostEqual(sum(b["gwTotal"] for b in buckets), 4.0, places=4)
+        self.assertAlmostEqual(sum(b["cwLocal"] for b in buckets), 1.0, places=4)
+        self.assertAlmostEqual(sum(b["cwExtOffline"] for b in buckets), 2.0, places=4)
+        self.assertAlmostEqual(sum(b["cwTotal"] for b in buckets), 3.0, places=4)
+
+        # External burst reports only the unexplained offline excess (2.8 gw, 2.0 cw).
+        bursts = self.dashboard_data._build_external_bursts(corr, ledger_rows, rates, max_bursts=10)
+        self.assertEqual(len(bursts), 1)
+        self.assertEqual(bursts[0]["kind"], "offline")
+        self.assertEqual(bursts[0]["pool"], "both")
+        self.assertAlmostEqual(bursts[0]["gwDelta"], 2.8, places=4)
+        self.assertAlmostEqual(bursts[0]["cwDelta"], 2.0, places=4)
+
+        # When local turn fully explains the gap delta, no offline burst is emitted.
+        big_ledger = [
+            {
+                "ts": t0 + 500.0, "startTs": t0 + 300.0, "model": "gemini-4-neon-xhigh",
+                "status": "ok", "accountId": "acct_a",
+                "tokens": {"input": 5000000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+            },
+            {
+                "ts": t0 + 600.0, "startTs": t0 + 400.0, "model": "claude-4-sonnet",
+                "status": "ok", "accountId": "acct_a",
+                "tokens": {"input": 4000000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+            },
+        ]
+        corr_full, _ = self.agy_usage.apply_local_token_correction(
+            tl, big_ledger, rates, five_h_to_weekly=0.25
+        )
+        self.assertAlmostEqual(corr_full[1]["dgw_active"], 4.0, places=4)
+        self.assertAlmostEqual(corr_full[1]["dgw_offline"], 0.0, places=4)
+        self.assertEqual(
+            self.dashboard_data._build_external_bursts(corr_full, big_ledger, rates, max_bursts=10),
+            [],
+        )
+
+    def test_incremental_cache_cold_read_race_and_partial_line(self):
+        self.agy_usage.clear_shared_runtime_caches()
+        t0 = 1797800000.0
+        l1 = json.dumps({"ts": t0, "endIso": "2026-12-21T10:00:00+08:00", "model": "gemini-4-hydrogen-high"}) + "\n"
+        l2 = json.dumps({"ts": t0 + 60, "endIso": "2026-12-21T10:01:00+08:00", "model": "gemini-4-hydrogen-high"}) + "\n"
+        l3 = json.dumps({"ts": t0 + 120, "endIso": "2026-12-21T10:02:00+08:00", "model": "gemini-4-hydrogen-high"}) + "\n"
+        with open(self.paths.LEDGER_PATH, "w", encoding="utf-8") as f:
+            f.write(l1 + l2)
+        real_led = os.path.realpath(self.paths.LEDGER_PATH)
+        st = os.stat(real_led)
+        stale_key = (real_led, st.st_mtime_ns - 10, len(l1.encode("utf-8")), getattr(st, "st_ino", 0))
+        with mock.patch.object(self.agy_usage, "_file_stat_key", return_value=stale_key):
+            rows_cold = self.agy_usage.load_raw_ledger_cached(self.paths.LEDGER_PATH)
+        self.assertEqual(len(rows_cold), 2)
+        # Cached key size must match actual consumed bytes (l1 + l2), NOT stale_key's len(l1).
+        self.assertEqual(self.agy_usage._LEDGER_RAW_CACHE["key"][2], len((l1 + l2).encode("utf-8")))
+        rows_same = self.agy_usage.load_raw_ledger_cached(self.paths.LEDGER_PATH)
+        self.assertEqual(len(rows_same), 2)
+        with open(self.paths.LEDGER_PATH, "a", encoding="utf-8") as f:
+            f.write(l3)
+        rows_after = self.agy_usage.load_raw_ledger_cached(self.paths.LEDGER_PATH)
+        self.assertEqual([r["ts"] for r in rows_after], [t0, t0 + 60, t0 + 120])
+
+        # Same cold-read race guard for load_monitor_rows_cached.
+        self.agy_usage.clear_shared_runtime_caches()
+        rst = {"g5": "2026-12-21T15:00:00Z", "gw": "2026-12-28T00:00:00Z", "c5": "", "cw": ""}
+        m1 = json.dumps({"ts": t0, "iso": "2026-12-21T10:00:00+08:00", "ok": True, "g5": 1.0, "gw": 1.0, "c5": 0.0, "cw": 0.0, "resets": rst}) + "\n"
+        m2 = json.dumps({"ts": t0 + 60, "iso": "2026-12-21T10:01:00+08:00", "ok": True, "g5": 2.0, "gw": 1.5, "c5": 0.0, "cw": 0.0, "resets": rst}) + "\n"
+        m3 = json.dumps({"ts": t0 + 120, "iso": "2026-12-21T10:02:00+08:00", "ok": True, "g5": 3.0, "gw": 2.0, "c5": 0.0, "cw": 0.0, "resets": rst}) + "\n"
+        with open(self.paths.MONITOR_LOG, "w", encoding="utf-8") as f:
+            f.write(m1 + m2)
+        real_mon = os.path.realpath(self.paths.MONITOR_LOG)
+        st_m = os.stat(real_mon)
+        stale_mkey = (real_mon, st_m.st_mtime_ns - 10, len(m1.encode("utf-8")), getattr(st_m, "st_ino", 0))
+        with mock.patch.object(self.agy_usage, "_file_stat_key", return_value=stale_mkey):
+            m_cold = self.agy_usage.load_monitor_rows_cached(self.paths.MONITOR_LOG)
+        self.assertEqual(len(m_cold), 2)
+        self.assertEqual(self.agy_usage._MON_ROWS_CACHE["key"][2], len((m1 + m2).encode("utf-8")))
+        with open(self.paths.MONITOR_LOG, "a", encoding="utf-8") as f:
+            f.write(m3)
+        m_after = self.agy_usage.load_monitor_rows_cached(self.paths.MONITOR_LOG)
+        self.assertEqual([r["ts"] for r in m_after], [t0, t0 + 60, t0 + 120])
+
+        # Unterminated trailing line must not be cached at a partial offset.
+        self.agy_usage.clear_shared_runtime_caches()
+        with open(self.paths.LEDGER_PATH, "w", encoding="utf-8") as f:
+            f.write(l1 + l2.rstrip("\n"))
+        p_rows = self.agy_usage.load_raw_ledger_cached(self.paths.LEDGER_PATH)
+        self.assertEqual(len(p_rows), 2)
+        self.assertIsNone(self.agy_usage._LEDGER_RAW_CACHE["key"])
+
+    def test_run_backfill_preserves_concurrent_ledger_append(self):
+        conv_uuid = "dddd1111-2222-3333-4444-555566667777"
+        logs_dir = os.path.join(self.paths.BRAIN_DIR, conv_uuid, ".system_generated", "logs")
+        os.makedirs(logs_dir, exist_ok=True)
+        t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        with open(os.path.join(logs_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE",
+                "created_at": (t0 + timedelta(seconds=10)).isoformat(),
+                "model": "gemini-4-hydrogen-high",
+                "input_tokens": 1200, "cache_read_tokens": 300, "output_tokens": 50,
+            }) + "\n")
+        orig_row = {
+            "conversationId": conv_uuid[:8],
+            "startIso": t0.isoformat(),
+            "endIso": (t0 + timedelta(seconds=20)).isoformat(),
+            "startTs": t0.timestamp(),
+            "ts": (t0 + timedelta(seconds=20)).timestamp(),
+            "model": "gemini-4-hydrogen-high",
+            "status": "ok",
+            "tokens": None,
+        }
+        concurrent_row = {
+            "conversationId": "eeee9999",
+            "startIso": (t0 + timedelta(seconds=60)).isoformat(),
+            "endIso": (t0 + timedelta(seconds=80)).isoformat(),
+            "startTs": (t0 + timedelta(seconds=60)).timestamp(),
+            "ts": (t0 + timedelta(seconds=80)).timestamp(),
+            "model": "gemini-4-neon-high",
+            "status": "ok",
+            "tokens": {"input": 500, "cacheRead": 0, "output": 20, "billedSteps": 1},
+        }
+        self._write_jsonl_rows(self.paths.LEDGER_PATH, [orig_row])
+
+        real_extract = self.agy_usage.extract_tokens_by_window
+        appended = {"done": False}
+
+        def _extract_and_append(*args, **kwargs):
+            res = real_extract(*args, **kwargs)
+            if not appended["done"]:
+                appended["done"] = True
+                with open(self.paths.LEDGER_PATH, "a", encoding="utf-8") as lf:
+                    lf.write(json.dumps(concurrent_row) + "\n")
+            return res
+
+        with mock.patch.object(self.agy_usage, "extract_tokens_by_window", side_effect=_extract_and_append):
+            self.agy_usage.run_backfill()
+
+        final_rows = self.agy_usage.load_entries(self.paths.LEDGER_PATH)
+        by_cid = {r["conversationId"]: r for r in final_rows}
+        self.assertIn(conv_uuid[:8], by_cid)
+        self.assertEqual(by_cid[conv_uuid[:8]]["tokens"]["billedSteps"], 1)
+        self.assertIn("eeee9999", by_cid)
+        self.assertEqual(by_cid["eeee9999"]["tokens"]["input"], 500)
+
+    def test_unknown_account_id_never_maps_to_legacy_alias(self):
+        unk = self.common.UNKNOWN_ACCOUNT_ID
+        self.common.set_legacy_account_alias("acct_legacy_owner", path=self.paths.ACCOUNTS_PATH, disable_auto_claim=False)
+        self.assertEqual(self.common.row_account_id({}, legacy_alias="acct_legacy_owner"), "acct_legacy_owner")
+        self.assertEqual(self.common.row_account_id({"accountId": unk}, legacy_alias="acct_legacy_owner"), unk)
+        self.assertFalse(self.common.record_account_seen(unk, path=self.paths.ACCOUNTS_PATH))
+        self.assertFalse(self.common.set_legacy_account_alias(unk, path=self.paths.ACCOUNTS_PATH))
+
+        # probe_antigravity_quota returning empty accountId (GetUserStatus timeout) writes __unknown__
+        t_now = datetime(2026, 12, 21, 11, 0, 0, tzinfo=timezone(timedelta(hours=8))).timestamp()
+        rst = {"g5": "2026-12-21T16:00:00Z", "gw": "2026-12-28T00:00:00Z", "c5": "", "cw": ""}
+        self._write_jsonl_rows(self.paths.MONITOR_LOG, [{
+            "ts": t_now - 60.0, "iso": datetime.fromtimestamp(t_now - 60.0, timezone(timedelta(hours=8))).isoformat(),
+            "ok": True, "g5": 1.0, "gw": 5.0, "c5": 0.0, "cw": 0.0, "resets": rst,
+        }])
+        wins_no_id = {
+            "__meta__": {"accountId": "", "accountLabel": "", "plan": "", "planName": "", "billingMode": "subscription"},
+            "gemini_5h": {"used": 10.0, "resetsAt": rst["g5"]},
+            "gemini_weekly": {"used": 99.0, "resetsAt": rst["gw"]},
+        }
+        with mock.patch.object(self.agy_monitor, "probe_antigravity_quota", return_value=(True, "", wins_no_id, 5)), \
+             mock.patch.object(self.agy_monitor, "get_local_idle_seconds", return_value=(100.0, 0)), \
+             mock.patch("time.time", return_value=t_now):
+            rec = self.agy_monitor.run_tick()
+        self.assertEqual(rec["accountId"], unk)
+
+        mon_rows = self.agy_monitor.load_monitor_rows(self.paths.MONITOR_LOG)
+        accts = self.agy_usage.discover_accounts(mon_rows=mon_rows, accounts_path=self.paths.ACCOUNTS_PATH)
+        self.assertNotIn(unk, [a["accountId"] for a in accts])
+        tl_owner = self.agy_monitor.clean_monitor_timeline(mon_rows, account_id="acct_legacy_owner")
+        self.assertEqual(len(tl_owner), 1)
+        self.assertAlmostEqual(tl_owner[0]["gw"], 5.0, places=4)
+        self.assertEqual(
+            self.agy_usage.resolve_active_account_id(
+                mon_rows=[rec], accounts_path=self.paths.ACCOUNTS_PATH
+            ),
+            "",
+        )
+        self.assertEqual(
+            self.agy_usage.build_account_time_anchors(mon_rows=[rec]),
+            [],
+        )
+
+    def test_maintenance_actions_validate_accounts_and_write_results(self):
+        # 1. set_hook_enabled returns False when hooks.json missing or lacks HOOK_KEY
+        missing_hooks = os.path.join(self.tmp.name, "missing_hooks.json")
+        self.assertFalse(self.agy_usage.set_hook_enabled(False, missing_hooks))
+        with mock.patch.object(self.dashboard_data, "HOOKS_JSON_PATH", missing_hooks):
+            res_miss = self.dashboard_data.perform_action("toggle_hook", {"enabled": False})
+        self.assertFalse(res_miss["ok"])
+        self.assertEqual(res_miss["error"], "hook_toggle_failed")
+
+        bad_hooks = os.path.join(self.tmp.name, "bad_hooks.json")
+        with open(bad_hooks, "w", encoding="utf-8") as f:
+            json.dump({"other_plugin": {"enabled": True}}, f)
+        self.assertFalse(self.agy_usage.set_hook_enabled(False, bad_hooks))
+
+        # 2. claim_legacy rejects unknown and ambiguous account IDs without mutating accounts.json
+        with open(self.paths.ACCOUNTS_PATH, "w", encoding="utf-8") as f:
+            json.dump({
+                "version": 1,
+                "legacyAccountId": "",
+                "accounts": {
+                    "acct_1111aaaa": {"label": "a@ex.com"},
+                    "acct_1111bbbb": {"label": "b@ex.com"},
+                },
+            }, f)
+        self._write_jsonl_rows(self.paths.MONITOR_LOG, [])
+        self._write_jsonl_rows(self.paths.LEDGER_PATH, [])
+        self.dashboard_data._clear_caches()
+        with mock.patch.object(self.dashboard_data, "fetch_quota_best", return_value=(None, 0)):
+            res_unk = self.dashboard_data.perform_action("claim_legacy", {"accountId": "acct_typo"})
+            res_amb = self.dashboard_data.perform_action("claim_legacy", {"accountId": "acct_1111"})
+        self.assertFalse(res_unk["ok"])
+        self.assertEqual(res_unk["error"], "unknown_account_id:acct_typo")
+        self.assertFalse(res_amb["ok"])
+        self.assertEqual(res_amb["error"], "ambiguous_account_id:acct_1111")
+        self.assertEqual(self.common.load_accounts_registry(self.paths.ACCOUNTS_PATH)["legacyAccountId"], "")
+
+        # 3. set_legacy_account_alias returns False on write failure, propagated by claim/unclaim
+        with mock.patch.object(self.common, "atomic_write_text", side_effect=OSError("disk full")):
+            self.assertFalse(self.common.set_legacy_account_alias("acct_1111aaaa", path=self.paths.ACCOUNTS_PATH))
+            with mock.patch.object(self.dashboard_data, "fetch_quota_best", return_value=(None, 0)):
+                res_cl_fail = self.dashboard_data.perform_action("claim_legacy", {"accountId": "acct_1111aaaa"})
+                res_un_fail = self.dashboard_data.perform_action("unclaim_legacy", {})
+        self.assertFalse(res_cl_fail["ok"])
+        self.assertEqual(res_cl_fail["error"], "accounts_write_failed")
+        self.assertFalse(res_un_fail["ok"])
+        self.assertEqual(res_un_fail["error"], "accounts_write_failed")
+
+    def test_malformed_numeric_token_line_preserves_valid_sibling_steps(self):
+        tp = os.path.join(self.tmp.name, "malformed_transcript.jsonl")
+        t0 = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        lines = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": (t0 + timedelta(seconds=5)).isoformat(),
+                "input_tokens": 1000, "cache_read_tokens": 200, "output_tokens": 50,
+            }),
+            json.dumps({
+                "step_index": "oops", "type": "PLANNER_RESPONSE", "created_at": (t0 + timedelta(seconds=10)).isoformat(),
+                "input_tokens": 999, "cache_read_tokens": 0, "output_tokens": 0,
+            }),
+            json.dumps({
+                "step_index": 2, "type": "PLANNER_RESPONSE", "created_at": (t0 + timedelta(seconds=15)).isoformat(),
+                "input_tokens": "bad_num", "cache_read_tokens": 0, "output_tokens": 0,
+            }),
+            json.dumps({
+                "step_index": 3, "type": "PLANNER_RESPONSE", "created_at": (t0 + timedelta(seconds=20)).isoformat(),
+                "input_tokens": 500, "cache_read_tokens": 100, "output_tokens": 25,
+            }),
+        ]
+        with open(tp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+        hook_mod = importlib.import_module("hook")
+        s_hook, st_hook = hook_mod.collect_turn_tokens(
+            tp, start_ts=t0.timestamp(), end_ts=(t0 + timedelta(seconds=30)).timestamp()
+        )
+        self.assertEqual(s_hook["billedSteps"], 2)
+        self.assertEqual([s["step"] for s in st_hook], [1, 3])
+        self.assertEqual(s_hook["input"], 1500)
+
+        s_ext, st_ext = self.agy_usage.extract_tokens_by_window(
+            tp, t0.timestamp(), (t0 + timedelta(seconds=30)).timestamp()
+        )
+        self.assertEqual(s_ext["billedSteps"], 2)
+        self.assertEqual([s["step"] for s in st_ext], [1, 3])
+        self.assertEqual(s_ext["input"], 1500)
+
+        untracked = self.agy_usage._collect_untracked_from_transcript(
+            "conv-malformed", tp, set(), [], "ws"
+        )
+        self.assertEqual(len(untracked), 1)
+        self.assertEqual(untracked[0]["tokens"]["billedSteps"], 2)
+        self.assertEqual(untracked[0]["tokens"]["input"], 1500)
+
+    def test_cross_pool_mixed_turn_attribution_invariance_and_bursts(self):
+        tz8 = timezone(timedelta(hours=8))
+        base_dt = datetime(2026, 12, 22, 21, 36, 48, tzinfo=tz8)
+        t_start = base_dt.timestamp()
+        t_s1 = t_start              # Claude step
+        t_s2 = t_start + 28.0       # Gemini step 1
+        t_s3 = t_start + 62.0       # Gemini step 2
+        iso = lambda ts: datetime.fromtimestamp(ts, tz8).isoformat()
+
+        # Mixed turn matching the live Pro bug: Stop model is Gemini, step 1 is Claude.
+        mixed_gem_stop = {
+            "startTs": t_s1,
+            "ts": t_s3,
+            "startIso": iso(t_s1),
+            "endIso": iso(t_s3),
+            "status": "transcript_only",
+            "model": "gemini-helium-medium",
+            "invocations": 3,
+            "tokens": {
+                "input": 900000,
+                "cacheRead": 0,
+                "output": 0,
+                "total": 900000,
+                "billedSteps": 3,
+            },
+            "tokenSteps": [
+                {"step": 1, "at": iso(t_s1), "type": "PLANNER_RESPONSE", "in": 500000, "cache": 0, "out": 0, "model": "claude-sonnet-5-5-medium"},
+                {"step": 2, "at": iso(t_s2), "type": "PLANNER_RESPONSE", "in": 300000, "cache": 0, "out": 0, "model": "gemini-helium-medium"},
+                {"step": 3, "at": iso(t_s3), "type": "PLANNER_RESPONSE", "in": 100000, "cache": 0, "out": 0, "model": "gemini-helium-medium"},
+            ],
+        }
+        # Mixed turn with Stop model Claude and an earlier Gemini step.
+        t2_s1 = t_start - 3600.0
+        t2_s2 = t2_s1 + 20.0
+        mixed_cg_stop = {
+            "startTs": t2_s1,
+            "ts": t2_s2,
+            "startIso": iso(t2_s1),
+            "endIso": iso(t2_s2),
+            "status": "transcript_only",
+            "model": "claude-sonnet-5-5-medium",
+            "invocations": 2,
+            "tokens": {
+                "input": 600000,
+                "cacheRead": 0,
+                "output": 0,
+                "total": 600000,
+                "billedSteps": 2,
+            },
+            "tokenSteps": [
+                {"step": 1, "at": iso(t2_s1), "type": "PLANNER_RESPONSE", "in": 200000, "cache": 0, "out": 0, "model": "gemini-4-neon-high"},
+                {"step": 2, "at": iso(t2_s2), "type": "PLANNER_RESPONSE", "in": 400000, "cache": 0, "out": 0, "model": "claude-sonnet-5-5-medium"},
+            ],
+        }
+
+        rates_both = {
+            "gemini-helium-medium": 1.25,
+            "gemini-4-neon-high": 2.5,
+            "claude-sonnet-5-5-medium": 40.0,
+        }
+        # Expected for mixed_gem_stop: gem = 0.4 * 1.25 = 0.5, cg = 0.5 * 40.0 = 20.0
+        # Expected for mixed_cg_stop:  gem = 0.2 * 2.5  = 0.5, cg = 0.4 * 40.0 = 16.0
+        by_pool = self.agy_usage.row_theoretical_weekly_by_pool(mixed_gem_stop, rates_both)
+        self.assertTrue(by_pool["hasGem"])
+        self.assertTrue(by_pool["hasCg"])
+        self.assertAlmostEqual(by_pool["gemini"], 0.5, places=6)
+        self.assertAlmostEqual(by_pool["claude_gpt"], 20.0, places=6)
+
+        # 1. summarize_period splits both pools and counts cg_turns/cg_steps for mixed turns.
+        since_dt = datetime(2026, 12, 22, 19, 0, 0)
+        summary = self.agy_usage.summarize_period([mixed_cg_stop, mixed_gem_stop], since_dt, rates_both)
+        self.assertAlmostEqual(summary["local_est_gw"], 1.0, places=6)
+        self.assertAlmostEqual(summary["local_est_cw"], 36.0, places=6)
+        self.assertEqual(summary["cg_turns"], 2)
+        self.assertEqual(summary["cg_steps"], 2)
+
+        # 2. local_weekly_in_range invariance under arbitrary cuts (including exact step boundaries).
+        full_lo, full_hi = t_s1 - 100.0, t_s3 + 100.0
+        full_gem = self.agy_usage.local_weekly_in_range([mixed_gem_stop], rates_both, full_lo, full_hi, pool="gemini")
+        full_cg = self.agy_usage.local_weekly_in_range([mixed_gem_stop], rates_both, full_lo, full_hi, pool="claude_gpt")
+        self.assertAlmostEqual(full_gem, 0.5, places=6)
+        self.assertAlmostEqual(full_cg, 20.0, places=6)
+        for cut in (t_s1, t_s1 + 10.0, t_s2, t_s2 + 15.0, t_s3):
+            g_left = self.agy_usage.local_weekly_in_range([mixed_gem_stop], rates_both, full_lo, cut, pool="gemini")
+            g_right = self.agy_usage.local_weekly_in_range([mixed_gem_stop], rates_both, cut, full_hi, pool="gemini")
+            c_left = self.agy_usage.local_weekly_in_range([mixed_gem_stop], rates_both, full_lo, cut, pool="claude_gpt")
+            c_right = self.agy_usage.local_weekly_in_range([mixed_gem_stop], rates_both, cut, full_hi, pool="claude_gpt")
+            self.assertAlmostEqual(g_left + g_right, full_gem, places=6, msg=f"gem cut={cut}")
+            self.assertAlmostEqual(c_left + c_right, full_cg, places=6, msg=f"cg cut={cut}")
+
+        # 3. Uncalibrated model in one pool never zeroes out calibrated steps in the other pool.
+        rates_gem_only = {"gemini-helium-medium": 1.25}
+        bp_partial = self.agy_usage.row_theoretical_weekly_by_pool(mixed_gem_stop, rates_gem_only)
+        self.assertAlmostEqual(bp_partial["gemini"], 0.5, places=6)
+        self.assertIsNone(bp_partial["claude_gpt"])
+        self.assertEqual(bp_partial["uncalibratedTok"], 500000)
+
+        rates_cg_only = {"claude-sonnet-5-5-medium": 40.0}
+        bp_cg_only = self.agy_usage.row_theoretical_weekly_by_pool(mixed_gem_stop, rates_cg_only)
+        self.assertIsNone(bp_cg_only["gemini"])
+        self.assertAlmostEqual(bp_cg_only["claude_gpt"], 20.0, places=6)
+        self.assertEqual(bp_cg_only["uncalibratedTok"], 400000)
+
+        # 4. _build_attribution_buckets splits mixed turn into gwLocal and cwLocal.
+        buckets = self.dashboard_data._build_attribution_buckets(
+            "24h",
+            datetime(2026, 12, 22, 22, 30, 0),
+            datetime(2026, 12, 22, 19, 0, 0),
+            [mixed_gem_stop],
+            [],
+            rates_both,
+        )
+        self.assertAlmostEqual(sum(b["gwLocal"] for b in buckets), 0.5, places=4)
+        self.assertAlmostEqual(sum(b["cwLocal"] for b in buckets), 20.0, places=4)
+
+        buckets_gem_only = self.dashboard_data._build_attribution_buckets(
+            "24h",
+            datetime(2026, 12, 22, 22, 30, 0),
+            datetime(2026, 12, 22, 19, 0, 0),
+            [mixed_gem_stop],
+            [],
+            rates_gem_only,
+        )
+        self.assertAlmostEqual(sum(b["gwLocal"] for b in buckets_gem_only), 0.5, places=4)
+        self.assertAlmostEqual(sum(b["cwLocal"] for b in buckets_gem_only), 0.0, places=4)
+
+        # 5. _build_external_bursts recognizes Claude step inside a Gemini-stop mixed turn
+        #    so the simultaneous +19.55% cw jump is NOT flagged as an external Claude burst.
+        mon_rows = [
+            {"ts": t_s1 - 50.0, "iso": iso(t_s1 - 50.0), "ok": True, "idle": False, "g5": 2.0, "gw": 72.5, "c5": 60.9, "cw": 30.45},
+            {"ts": t_s1 + 12.0, "iso": iso(t_s1 + 12.0), "ok": True, "idle": False, "g5": 2.0, "gw": 72.5, "c5": 100.0, "cw": 50.0},
+            {"ts": t_s3 + 11.0, "iso": iso(t_s3 + 11.0), "ok": True, "idle": False, "g5": 4.0, "gw": 73.0, "c5": 100.0, "cw": 50.0},
+        ]
+        tl = self.agy_monitor.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+        corr, _ = self.agy_usage.apply_local_token_correction(tl, [mixed_gem_stop], rates_gem_only, five_h_to_weekly=0.25)
+        bursts = self.dashboard_data._build_external_bursts(corr, [mixed_gem_stop], weekly_rates=rates_gem_only, max_bursts=10)
+        self.assertEqual(bursts, [])
+
+        # 6. Offline claude_gpt gap tick where local cw fully explains dcw must NOT emit a
+        #    cwDelta=0 burst solely because dc5 > 0.01.
+        t_off0 = t_start + 1000.0
+        t_off1 = t_off0 + 900.0
+        mon_off = [
+            {"ts": t_off0, "iso": iso(t_off0), "ok": True, "idle": False, "g5": 4.0, "gw": 73.0, "c5": 10.0, "cw": 5.0},
+            {"ts": t_off1, "iso": iso(t_off1), "ok": True, "idle": False, "g5": 4.0, "gw": 73.0, "c5": 30.0, "cw": 15.0},
+        ]
+        off_turn = {
+            "startTs": t_off0 + 100.0,
+            "ts": t_off0 + 200.0,
+            "startIso": iso(t_off0 + 100.0),
+            "endIso": iso(t_off0 + 200.0),
+            "status": "ok",
+            "model": "gemini-helium-medium",
+            "invocations": 2,
+            "tokens": {"input": 250000, "cacheRead": 0, "output": 0, "billedSteps": 2},
+            "tokenSteps": [
+                {"step": 1, "at": iso(t_off0 + 120.0), "type": "PLANNER_RESPONSE", "in": 250000, "cache": 0, "out": 0, "model": "claude-sonnet-5-5-medium"},
+                {"step": 2, "at": iso(t_off0 + 180.0), "type": "PLANNER_RESPONSE", "in": 0, "cache": 0, "out": 0, "model": "gemini-helium-medium"},
+            ],
+        }
+        tl_off = self.agy_monitor.clean_monitor_timeline(mon_off, five_h_to_weekly=0.25)
+        corr_off, _ = self.agy_usage.apply_local_token_correction(tl_off, [off_turn], rates_both, five_h_to_weekly=0.25)
+        bursts_off = self.dashboard_data._build_external_bursts(corr_off, [off_turn], weekly_rates=rates_both, max_bursts=10)
+        self.assertEqual(bursts_off, [])
 
 
 if __name__ == "__main__":

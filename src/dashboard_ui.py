@@ -2507,13 +2507,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return 100;
     }
 
-    function renderLineChart(series) {
+    function renderLineChart(series, windowRange, windowKey) {
       const t = T();
       const host = document.getElementById('lineChartHost');
       const tip = document.getElementById('lineTooltip');
       Array.from(host.querySelectorAll('svg, .empty')).forEach(el => el.remove());
 
-      if (!series || series.length < 2) {
+      if (!series || series.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'empty';
         empty.textContent = t.noLineData;
@@ -2544,13 +2544,30 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const remOf = v => Math.max(0, Math.min(100, 100 - Number(v || 0)));
       series = series.map(p => Object.assign({}, p, {
+        ts: Number(p.ts),
+        gapBeforeSec: Number(p.gapBeforeSec || 0),
         gw: remOf(p.gw),
         cw: remOf(p.cw),
         rawGw: remOf(p.rawGw),
         rawCw: remOf(p.rawCw)
       }));
-      const tMin = series[0].ts;
-      const tMax = Math.max(tMin + 60, series[series.length - 1].ts);
+      const firstPt = series[0];
+      const lastPt = series[series.length - 1];
+      const effWin = (windowKey !== undefined && windowKey !== null && windowKey !== '')
+        ? String(windowKey)
+        : String(currentWindow || '');
+      const wr = windowRange && typeof windowRange === 'object' ? windowRange : null;
+      const wrStart = wr && wr.startTs !== undefined && wr.startTs !== null ? Number(wr.startTs) : NaN;
+      const wrEnd = wr && wr.endTs !== undefined && wr.endTs !== null ? Number(wr.endTs) : NaN;
+      const hasWindowRange = effWin !== 'all'
+        && Number.isFinite(wrStart)
+        && Number.isFinite(wrEnd)
+        && wrEnd > wrStart;
+      const tMin = hasWindowRange ? Math.min(wrStart, firstPt.ts) : firstPt.ts;
+      const tMax = hasWindowRange
+        ? Math.max(tMin + 60, Math.max(wrEnd, lastPt.ts))
+        : Math.max(tMin + 60, lastPt.ts);
+      const spanSec = tMax - tMin;
       let minRem = 100;
       for (const p of series) {
         if (showGem) minRem = Math.min(minRem, p.gw, showRawNoise ? p.rawGw : 100);
@@ -2559,10 +2576,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const yMin = minRem >= 50 ? Math.max(0, Math.floor((minRem - 5) / 10) * 10) : 0;
       const yMax = 100;
       const ySpan = Math.max(10, yMax - yMin);
-      const xOf = ts => padL + ((ts - tMin) / (tMax - tMin)) * plotW;
+      const xOf = ts => padL + ((ts - tMin) / spanSec) * plotW;
       const yOf = v => padT + plotH - (Math.max(0, Math.min(ySpan, v - yMin)) / ySpan) * plotH;
 
       let bandsSvg = '';
+      const pushOfflineBand = (startTs, endTs, kind) => {
+        if (!(endTs > startTs)) return;
+        const gx1 = xOf(startTs), gx2 = xOf(endTs);
+        const gw = Math.max(2, gx2 - gx1);
+        const drawX = Math.min(gx1, padL + plotW - gw);
+        bandsSvg += `<rect data-offline-band="${kind}" x="${drawX.toFixed(1)}" y="${padT}" width="${gw.toFixed(1)}" height="${plotH}" fill="url(#sleepHatch)" />`;
+        if (gw > 28) {
+          bandsSvg += `<text x="${(drawX + gw / 2).toFixed(1)}" y="${(padT + 13).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--um-off)" opacity="0.9">${esc(t.chartSleep)}</text>`;
+        }
+      };
+
+      if (firstPt.ts - tMin > 300 && (firstPt.offlineGap || firstPt.gapBeforeSec > 300)) {
+        const leadStartTs = Math.max(tMin, firstPt.gapBeforeSec > 0 ? firstPt.ts - firstPt.gapBeforeSec : tMin);
+        pushOfflineBand(leadStartTs, firstPt.ts, 'leading');
+      }
+
       let bStart = null;
       for (let i = 0; i < series.length; i++) {
         const p = series[i];
@@ -2573,12 +2606,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             if (x2 > x1) bandsSvg += `<rect x="${x1.toFixed(1)}" y="${padT}" width="${(x2 - x1).toFixed(1)}" height="${plotH}" fill="var(--um-idle-band)" />`;
             bStart = null;
           }
-          const gx1 = xOf(sleepStartTs), gx2 = xOf(p.ts);
-          const gw = Math.max(2, gx2 - gx1);
-          bandsSvg += `<rect x="${gx1.toFixed(1)}" y="${padT}" width="${gw.toFixed(1)}" height="${plotH}" fill="url(#sleepHatch)" />`;
-          if (gw > 28) {
-            bandsSvg += `<text x="${(gx1 + gw / 2).toFixed(1)}" y="${(padT + 13).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--um-off)" opacity="0.9">${esc(t.chartSleep)}</text>`;
-          }
+          pushOfflineBand(sleepStartTs, p.ts, 'gap');
           if (p.idle) bStart = p.ts;
           continue;
         }
@@ -2590,8 +2618,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
       }
       if (bStart !== null) {
-        const x1 = xOf(bStart), x2 = xOf(series[series.length - 1].ts);
+        const x1 = xOf(bStart), x2 = xOf(lastPt.ts);
         if (x2 > x1) bandsSvg += `<rect x="${x1.toFixed(1)}" y="${padT}" width="${(x2 - x1).toFixed(1)}" height="${plotH}" fill="var(--um-idle-band)" />`;
+      }
+      if (tMax - lastPt.ts > 300) {
+        pushOfflineBand(lastPt.ts, tMax, 'trailing');
       }
 
       let resetsSvg = '';
@@ -2646,25 +2677,35 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="9.5" font-family="var(--um-mono)" fill="var(--um-muted)">${Math.round(v)}%</text>`;
       }).join('');
 
-      const xLabels = [0, 0.5, 1].map(f => {
-        const idx = Math.min(series.length - 1, Math.round(f * (series.length - 1)));
-        const p = series[idx];
-        const isMultiDay = (tMax - tMin) > 36 * 3600;
-        const lbl = isMultiDay ? p.iso.slice(5, 10) : p.iso.slice(11, 16);
-        const x = xOf(p.ts);
+      const isMultiDay = spanSec > 36 * 3600;
+      const pad2 = n => String(n).padStart(2, '0');
+      const fmtTick = tsSec => {
+        const d = new Date(tsSec * 1000);
+        return isMultiDay
+          ? `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+          : `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      };
+      const fmtTipTs = tsSec => {
+        const d = new Date(tsSec * 1000);
+        return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+      };
+      const tickFracs = plotW >= 290 ? [0, 0.25, 0.5, 0.75, 1] : [0, 0.5, 1];
+      const xLabels = tickFracs.map(f => {
+        const ts = tMin + f * spanSec;
+        const x = xOf(ts);
         const anchor = f === 0 ? 'start' : (f === 1 ? 'end' : 'middle');
-        return `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="${anchor}" font-size="9.5" font-family="var(--um-mono)" fill="var(--um-muted)">${esc(lbl)}</text>`;
+        return `<text class="x-tick" x="${x.toFixed(1)}" y="${H - 6}" text-anchor="${anchor}" font-size="9.5" font-family="var(--um-mono)" fill="var(--um-muted)">${esc(fmtTick(ts))}</text>`;
       }).join('');
 
       let pathsSvg = '';
       if (showRawNoise) {
         if (showGem) {
           const rgw = buildPaths('rawGw', null, false);
-          pathsSvg += `<path d="${rgw.lineD}" fill="none" stroke="var(--um-local)" stroke-width="1" stroke-dasharray="2,2" opacity="0.40" />`;
+          if (rgw.lineD) pathsSvg += `<path d="${rgw.lineD}" fill="none" stroke="var(--um-local)" stroke-width="1" stroke-dasharray="2,2" opacity="0.40" />`;
         }
         if (showCg) {
           const rcw = buildPaths('rawCw', null, false);
-          pathsSvg += `<path d="${rcw.lineD}" fill="none" stroke="var(--um-cg)" stroke-width="1" stroke-dasharray="2,2" opacity="0.40" />`;
+          if (rcw.lineD) pathsSvg += `<path d="${rcw.lineD}" fill="none" stroke="var(--um-cg)" stroke-width="1" stroke-dasharray="2,2" opacity="0.40" />`;
         }
       }
       if (showCg) {
@@ -2678,6 +2719,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (gwP.areaD) pathsSvg += `<path d="${gwP.areaD}" fill="url(#gradGem)" />`;
         if (gwP.bridgeD) pathsSvg += `<path d="${gwP.bridgeD}" fill="none" stroke="var(--um-local)" stroke-width="1.3" stroke-dasharray="2,4" opacity="0.60" />`;
         pathsSvg += `<path d="${gwP.lineD}" fill="none" stroke="var(--um-local)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" />`;
+      }
+      if (series.length === 1) {
+        const cx = xOf(firstPt.ts).toFixed(1);
+        if (showCg) {
+          pathsSvg += `<circle class="single-pt-cw" cx="${cx}" cy="${yOf(firstPt.cw).toFixed(1)}" r="3.6" fill="var(--um-cg)" stroke="var(--um-bg)" stroke-width="1.5" />`;
+        }
+        if (showGem) {
+          pathsSvg += `<circle class="single-pt-gw" cx="${cx}" cy="${yOf(firstPt.gw).toFixed(1)}" r="3.8" fill="var(--um-local)" stroke="var(--um-bg)" stroke-width="1.5" />`;
+        }
       }
 
       const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -2716,15 +2766,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const handleMove = clientX => {
         const rect = svg.getBoundingClientRect();
+        if (!rect || !Number.isFinite(rect.width) || rect.width <= 0) return;
         const relX = ((clientX - rect.left) / rect.width) * W;
         const ratio = Math.max(0, Math.min(1, (relX - padL) / plotW));
-        const targetTs = tMin + ratio * (tMax - tMin);
+        const targetTs = tMin + ratio * spanSec;
         let best = series[0], bestDist = Infinity;
         for (const p of series) {
           const dist = Math.abs(p.ts - targetTs);
           if (dist < bestDist) { bestDist = dist; best = p; }
         }
         const cx = xOf(best.ts);
+        if (!Number.isFinite(cx)) return;
         cross.setAttribute('x1', cx.toFixed(1));
         cross.setAttribute('x2', cx.toFixed(1));
         cross.setAttribute('visibility', 'visible');
@@ -2741,15 +2793,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
 
         const st = best.offlineGap ? t.stSleepWake : (best.idle ? t.stIdle : t.stActive);
+        const bestTime = best.iso ? String(best.iso).slice(5, 19) : fmtTipTs(best.ts);
         tip.innerHTML = `
-          <div class="tt-time"><span>${esc(best.iso.slice(5, 19))}</span><span style="color:var(--um-muted)">${esc(st)}</span></div>
+          <div class="tt-time"><span>${esc(bestTime)}</span><span style="color:var(--um-muted)">${esc(st)}</span></div>
           ${showGem ? `<div class="tt-row"><span style="color:var(--um-local)">Gem Wk</span><span>${esc(t.remWord)} ${best.gw.toFixed(2)}%${esc(fmtNegDelta(best.dgw))}</span></div>` : ''}
           ${showCg ? `<div class="tt-row"><span style="color:var(--um-cg)">C/G Wk</span><span>${esc(t.remWord)} ${best.cw.toFixed(2)}%${esc(fmtNegDelta(best.dcw))}</span></div>` : ''}
         `;
         tip.classList.add('show');
         const tipW = tip.offsetWidth || 180;
         const leftPx = (cx / W) * rect.width;
-        const clamped = leftPx + 12 + tipW > rect.width ? Math.max(4, leftPx - tipW - 10) : Math.min(rect.width - tipW - 4, leftPx + 10);
+        const clamped = leftPx + 12 + tipW > rect.width
+          ? Math.max(4, leftPx - tipW - 10)
+          : Math.max(4, Math.min(rect.width - tipW - 4, leftPx + 10));
         tip.style.left = `${clamped.toFixed(0)}px`;
         tip.style.top = '8px';
       };
@@ -2962,7 +3017,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           hintEl.style.display = 'none';
         }
       }
-      renderLineChart(m.series || []);
+      renderLineChart(m.series || [], wr, m.window || currentWindow);
       renderBarChart(m.buckets || []);
       renderChangesTable(d);
     }
@@ -3210,7 +3265,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const unclaimBtn = document.getElementById('btnUnclaimLegacy');
       if (unclaimBtn) unclaimBtn.hidden = !legBoundId;
       const rows = [
-        [t.diagVer, `v${diag.version || '0.4.0'}`],
+        [t.diagVer, `v${diag.version || '0.4.1'}`],
         [t.diagAppVer, diag.appVersion ? `v${diag.appVersion}${diag.appVersionSince ? ' (' + diag.appVersionSince.slice(5, 16) + ')' : ''}` : '-'],
         [t.diagAccount, `${diag.accountLabel || diag.accountId || '-'}${diag.planName || diag.plan ? ' (' + (diag.planName || diag.plan) + ')' : ''}`],
         [t.diagAccountsCount, String(diag.accountCount || 0)],
@@ -4118,7 +4173,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.querySelectorAll('#poolGroup button').forEach(b => b.classList.remove('active'));
         el.classList.add('active');
         linePoolMode = el.dataset.pool;
-        if (latestData) renderLineChart((latestData.monitor || {}).series || []);
+        if (latestData) {
+          const m = latestData.monitor || {};
+          renderLineChart(m.series || [], m.windowRange || {}, m.window || currentWindow);
+        }
       });
     });
 
@@ -4152,7 +4210,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     document.getElementById('chkRawNoise').addEventListener('change', e => {
       showRawNoise = Boolean(e.target.checked);
-      if (latestData) renderLineChart((latestData.monitor || {}).series || []);
+      if (latestData) {
+        const m = latestData.monitor || {};
+        renderLineChart(m.series || [], m.windowRange || {}, m.window || currentWindow);
+      }
     });
 
     document.getElementById('langToggleBtn').addEventListener('click', () => {

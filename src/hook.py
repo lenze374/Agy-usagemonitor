@@ -151,7 +151,10 @@ def collect_turn_tokens(path, start_step_index=None, start_ts=None, end_ts=None,
             step_idx = obj.get("step_index")
             if step_idx is None:
                 continue
-            step_idx = int(step_idx)
+            try:
+                step_idx = int(step_idx)
+            except (TypeError, ValueError):
+                continue
             at_str = str(obj.get("created_at") or "").strip()
             s_key = (step_idx, at_str) if at_str else step_idx
             if s_key in seen_steps:
@@ -180,9 +183,12 @@ def collect_turn_tokens(path, start_step_index=None, start_ts=None, end_ts=None,
                 elif tname == "invoke_subagent":
                     sub_calls += 1
 
-            in_t = int(obj.get("input_tokens") or 0)
-            cr_t = int(obj.get("cache_read_tokens") or 0)
-            out_t = int(obj.get("output_tokens") or 0)
+            try:
+                in_t = int(obj.get("input_tokens") or 0)
+                cr_t = int(obj.get("cache_read_tokens") or 0)
+                out_t = int(obj.get("output_tokens") or 0)
+            except (TypeError, ValueError):
+                continue
             if in_t <= 0 and cr_t <= 0 and out_t <= 0:
                 continue
             seen_steps.add(s_key)

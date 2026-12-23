@@ -25,6 +25,7 @@ if SRC_DIR not in sys.path:
 
 from common import (
     LEGACY_ACCOUNT_ID,
+    UNKNOWN_ACCOUNT_ID,
     atomic_write_text,
     clear_legacy_alias_cache,
     detect_antigravity_app_version,
@@ -273,7 +274,7 @@ def discover_accounts(mon_rows=None, ledger_rows=None, live_snap=None, accounts_
         if not isinstance(info, dict):
             continue
         aid_s = str(aid or "").strip()
-        if not aid_s:
+        if not aid_s or aid_s == UNKNOWN_ACCOUNT_ID:
             continue
         rec = _ensure(aid_s)
         rec["label"] = str(info.get("label") or rec["label"])
@@ -285,7 +286,7 @@ def discover_accounts(mon_rows=None, ledger_rows=None, live_snap=None, accounts_
             rec["lastSeenTs"] = ts_v
             rec["lastSeenIso"] = str(info.get("lastSeenIso") or rec["lastSeenIso"])
 
-    if live_aid:
+    if live_aid and live_aid != UNKNOWN_ACCOUNT_ID:
         rec = _ensure(live_aid)
         rec["isLive"] = True
         rec["label"] = str(live_snap.get("accountLabel") or rec["label"])
@@ -302,6 +303,8 @@ def discover_accounts(mon_rows=None, ledger_rows=None, live_snap=None, accounts_
         if not isinstance(r, dict) or not r.get("ok"):
             continue
         aid = row_account_id(r, legacy_alias=legacy_alias)
+        if aid == UNKNOWN_ACCOUNT_ID:
+            continue
         rec = _ensure(aid)
         rec["monitorCount"] += 1
         if r.get("plan") and not rec["plan"]:
@@ -317,6 +320,8 @@ def discover_accounts(mon_rows=None, ledger_rows=None, live_snap=None, accounts_
         if not isinstance(r, dict):
             continue
         aid = row_account_id(r, legacy_alias=legacy_alias)
+        if aid == UNKNOWN_ACCOUNT_ID:
+            continue
         rec = _ensure(aid)
         rec["ledgerCount"] += 1
         if r.get("plan") and not rec["plan"]:
@@ -376,7 +381,7 @@ def resolve_active_account_id(
         return req
 
     live_aid = str((live_snap or {}).get("accountId") or "").strip()
-    if live_aid:
+    if live_aid and live_aid != UNKNOWN_ACCOUNT_ID:
         return live_aid
 
     reg = load_accounts_registry(path=accounts_path)
@@ -389,22 +394,82 @@ def resolve_active_account_id(
     for r in mon_rows or []:
         if not isinstance(r, dict) or not r.get("ok"):
             continue
+        r_aid = row_account_id(r)
+        if r_aid == UNKNOWN_ACCOUNT_ID:
+            continue
         r_ts = float(r.get("ts") or parse_iso_epoch(r.get("iso")) or 0.0)
         if r_ts >= latest_ts:
             latest_ts = r_ts
-            latest_aid = row_account_id(r)
+            latest_aid = r_aid
     for r in ledger_rows or []:
         if not isinstance(r, dict):
+            continue
+        r_aid = row_account_id(r)
+        if r_aid == UNKNOWN_ACCOUNT_ID:
             continue
         r_ts = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or 0.0)
         if r_ts > latest_ts:
             latest_ts = r_ts
-            latest_aid = row_account_id(r)
+            latest_aid = r_aid
     if latest_aid:
         return latest_aid
     if accounts:
         return accounts[0]["accountId"]
-    return LEGACY_ACCOUNT_ID if (mon_rows or ledger_rows) else ""
+    has_non_unknown = any(
+        isinstance(r, dict) and row_account_id(r) != UNKNOWN_ACCOUNT_ID
+        for r in (mon_rows or [])
+    ) or any(
+        isinstance(r, dict) and row_account_id(r) != UNKNOWN_ACCOUNT_ID
+        for r in (ledger_rows or [])
+    )
+    return LEGACY_ACCOUNT_ID if has_non_unknown else ""
+
+
+def resolve_existing_real_account(
+    requested_account_id,
+    mon_rows=None,
+    ledger_rows=None,
+    live_snap=None,
+    accounts_path=ACCOUNTS_PATH,
+):
+    """
+    Validate that an explicit account ID uniquely matches a real discovered account
+    (excluding `legacy` and `UNKNOWN_ACCOUNT_ID`). Returns `(account_id, "")` or `("", err)`.
+    """
+    req = str(requested_account_id or "").strip()
+    if not req or req.lower() == "auto":
+        aid = resolve_active_account_id(
+            requested_account_id=None,
+            mon_rows=mon_rows,
+            ledger_rows=ledger_rows,
+            live_snap=live_snap,
+            accounts_path=accounts_path,
+        )
+        if not aid or aid in (LEGACY_ACCOUNT_ID, UNKNOWN_ACCOUNT_ID):
+            return "", "no_real_account_for_legacy_claim"
+        return aid, ""
+    req_low = req.lower()
+    if req_low in (LEGACY_ACCOUNT_ID, UNKNOWN_ACCOUNT_ID):
+        return "", f"invalid_account_for_legacy_claim:{req}"
+    accts = [
+        a
+        for a in discover_accounts(
+            mon_rows=mon_rows,
+            ledger_rows=ledger_rows,
+            live_snap=live_snap,
+            accounts_path=accounts_path,
+        )
+        if a.get("accountId") and a["accountId"] not in (LEGACY_ACCOUNT_ID, UNKNOWN_ACCOUNT_ID)
+    ]
+    exact = [a["accountId"] for a in accts if a["accountId"].lower() == req_low]
+    if len(exact) == 1:
+        return exact[0], ""
+    pref = [a["accountId"] for a in accts if a["accountId"].lower().startswith(req_low)]
+    if len(pref) == 1:
+        return pref[0], ""
+    if len(pref) > 1:
+        return "", f"ambiguous_account_id:{req}"
+    return "", f"unknown_account_id:{req}"
 
 
 def build_account_time_anchors(mon_rows=None, ledger_rows=None):
@@ -413,15 +478,21 @@ def build_account_time_anchors(mon_rows=None, ledger_rows=None):
     for r in mon_rows or []:
         if not isinstance(r, dict) or not r.get("ok"):
             continue
+        r_aid = row_account_id(r)
+        if r_aid == UNKNOWN_ACCOUNT_ID:
+            continue
         r_ts = float(r.get("ts") or parse_iso_epoch(r.get("iso")) or 0.0)
         if r_ts > 0:
-            anchors.append((r_ts, row_account_id(r)))
+            anchors.append((r_ts, r_aid))
     for r in ledger_rows or []:
         if not isinstance(r, dict) or r.get("status") == "transcript_only":
             continue
+        r_aid = row_account_id(r)
+        if r_aid == UNKNOWN_ACCOUNT_ID:
+            continue
         r_ts = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or 0.0)
         if r_ts > 0:
-            anchors.append((r_ts, row_account_id(r)))
+            anchors.append((r_ts, r_aid))
     anchors.sort(key=lambda x: x[0])
     return anchors
 
@@ -587,6 +658,110 @@ def row_theoretical_weekly(r, weekly_rates, rate_preset="none", rate_schedules=N
     return val
 
 
+def _row_has_pool(r, pool):
+    """Return True if a ledger turn has any steps belonging to `pool` (`gemini` or `claude_gpt`)."""
+    want_3p = pool in ("claude_gpt", "3p", "cg")
+    by_m = split_turn_steps_by_model(r)
+    if by_m:
+        return any(is_third_party_model(m_i) == want_3p for m_i in by_m.keys())
+    return is_third_party_model(r.get("model")) == want_3p
+
+
+def row_theoretical_weekly_by_pool(r, weekly_rates, rate_preset="none", rate_schedules=None):
+    """
+    Compute theoretical weekly quota spend split strictly by pool (`gemini` vs `claude_gpt`).
+    An uncalibrated model in one pool never zeroes out calibrated steps in the other pool.
+    Within a pool:
+      - No steps for that pool -> value is `0.0`, `hasGem`/`hasCg` is False;
+      - At least one calibrated step -> sums calibrated steps in that pool;
+      - All steps in that pool uncalibrated -> value is `None`, `hasGem`/`hasCg` is True.
+    """
+    at_ts = _turn_epoch(r) if rate_schedules else None
+    by_m = split_turn_steps_by_model(r)
+    if by_m:
+        gem_items = []
+        cg_items = []
+        for m_i, tok_m in by_m.items():
+            if is_third_party_model(m_i):
+                cg_items.append((m_i, tok_m))
+            else:
+                gem_items.append((m_i, tok_m))
+        step_cnt_from_by_m = True
+    else:
+        m = str(r.get("model") or "auto")
+        tok = r.get("tokens") or {}
+        if is_third_party_model(m):
+            gem_items = []
+            cg_items = [(m, tok)]
+        else:
+            gem_items = [(m, tok)]
+            cg_items = []
+        step_cnt_from_by_m = False
+
+    inv_cnt = int(r.get("invocations", 1))
+
+    def _eval_pool(items):
+        if not items:
+            return 0.0, False, False, 0, 0
+        total_val = 0.0
+        any_est = False
+        cal_any = False
+        uncal_tok = 0
+        if step_cnt_from_by_m:
+            steps_n = sum(int(tok_m.get("count") or 0) for _, tok_m in items) or inv_cnt
+        else:
+            steps_n = inv_cnt
+        for m_i, tok_m in items:
+            w_rate, is_est, _ = resolve_model_rate(
+                m_i, weekly_rates, rate_preset=rate_preset, at_ts=at_ts, rate_schedules=rate_schedules
+            )
+            if w_rate is not None:
+                total_val += eq_input_1m(tok_m) * w_rate
+                any_est = any_est or is_est
+                cal_any = True
+            else:
+                if step_cnt_from_by_m:
+                    uncal_tok += (
+                        int(tok_m.get("input") or 0)
+                        + int(tok_m.get("cacheRead") or 0)
+                        + int(tok_m.get("output") or 0)
+                    )
+                else:
+                    uncal_tok += int(
+                        tok_m.get("total")
+                        or (
+                            int(tok_m.get("input") or 0)
+                            + int(tok_m.get("cacheRead") or 0)
+                            + int(tok_m.get("output") or 0)
+                        )
+                    )
+        if not cal_any:
+            return None, False, True, steps_n, uncal_tok
+        return total_val, any_est, True, steps_n, uncal_tok
+
+    gem_val, gem_fb, has_gem, gem_steps, gem_uncal = _eval_pool(gem_items)
+    cg_val, cg_fb, has_cg, cg_steps, cg_uncal = _eval_pool(cg_items)
+    return {
+        "gemini": gem_val,
+        "claude_gpt": cg_val,
+        "hasFallbackGem": gem_fb,
+        "hasFallbackCg": cg_fb,
+        "hasGem": has_gem,
+        "hasCg": has_cg,
+        "gemSteps": gem_steps,
+        "cgSteps": cg_steps,
+        "uncalibratedTok": gem_uncal + cg_uncal,
+    }
+
+
+def row_pool_theoretical_weekly(r, pool, weekly_rates, rate_preset="none", rate_schedules=None):
+    """Return theoretical weekly quota spend for `pool` (`gemini` or `claude_gpt`) only."""
+    info = row_theoretical_weekly_by_pool(
+        r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+    )
+    return info["claude_gpt"] if pool in ("claude_gpt", "3p", "cg") else info["gemini"]
+
+
 def get_hook_enabled(hooks_json_path=HOOKS_JSON_PATH):
     if not os.path.exists(hooks_json_path):
         return False
@@ -604,16 +779,25 @@ def get_hook_enabled(hooks_json_path=HOOKS_JSON_PATH):
 def set_hook_enabled(enable, hooks_json_path=HOOKS_JSON_PATH):
     if not os.path.exists(hooks_json_path):
         safe_print(f"配置文件不存在: {hooks_json_path}")
-        return
-    with open(hooks_json_path, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-    if HOOK_KEY not in cfg:
+        return False
+    try:
+        with open(hooks_json_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        safe_print(f"读取配置失败: {hooks_json_path} ({e})")
+        return False
+    if not isinstance(cfg, dict) or HOOK_KEY not in cfg or not isinstance(cfg[HOOK_KEY], dict):
         safe_print(f"未在 {hooks_json_path} 中找到 {HOOK_KEY}")
-        return
+        return False
     cfg[HOOK_KEY]["enabled"] = bool(enable)
-    atomic_write_text(hooks_json_path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    try:
+        atomic_write_text(hooks_json_path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    except OSError as e:
+        safe_print(f"写入配置失败: {hooks_json_path} ({e})")
+        return False
     state_str = "已启用 (ON)" if enable else "已暂停 (OFF)"
     safe_print(f"全局额度追踪 Hook 状态: {state_str}")
+    return True
 
 
 def print_live_quota():
@@ -740,7 +924,10 @@ def extract_tokens_by_window(transcript_path, start_epoch, end_epoch, exclude_st
                 step_idx = obj.get("step_index")
                 if step_idx is None:
                     continue
-                step_idx = int(step_idx)
+                try:
+                    step_idx = int(step_idx)
+                except (TypeError, ValueError):
+                    continue
                 at_str = str(obj.get("created_at") or "").strip()
                 s_key = _step_identity_key(step_idx, at_str)
                 if s_key in seen or _is_step_excluded(step_idx, at_str, exclude_steps):
@@ -760,9 +947,12 @@ def extract_tokens_by_window(transcript_path, start_epoch, end_epoch, exclude_st
                     elif tname == "invoke_subagent":
                         subagent_calls += 1
 
-                in_t = int(obj.get("input_tokens") or 0)
-                cr_t = int(obj.get("cache_read_tokens") or 0)
-                out_t = int(obj.get("output_tokens") or 0)
+                try:
+                    in_t = int(obj.get("input_tokens") or 0)
+                    cr_t = int(obj.get("cache_read_tokens") or 0)
+                    out_t = int(obj.get("output_tokens") or 0)
+                except (TypeError, ValueError):
+                    continue
                 if in_t <= 0 and cr_t <= 0 and out_t <= 0:
                     continue
                 seen.add(s_key)
@@ -843,7 +1033,10 @@ def enrich_turn_steps_from_transcript(transcript_path, existing_steps, step_star
                 step_idx = obj.get("step_index")
                 if step_idx is None:
                     continue
-                step_idx = int(step_idx)
+                try:
+                    step_idx = int(step_idx)
+                except (TypeError, ValueError):
+                    continue
                 if step_idx < s_min or step_idx > s_max or step_idx in seen:
                     continue
                 seen.add(step_idx)
@@ -931,12 +1124,51 @@ _LEDGER_ANN_CACHE = {"key": None, "rows": None}
 _CAL_SNAP_CACHE = {}
 
 
-def _read_file_head(path, max_bytes=64):
+def _load_jsonl_snapshot(path, row_filter=None):
+    """
+    Read a JSONL file from a single binary handle and pair parsed rows with the exact
+    `fstat()` metadata and newline-terminated `consumed` byte count (prevents cold-read
+    append races from duplicating a line on the next incremental tail read).
+    """
+    if not path or not os.path.isfile(path):
+        return [], None, b""
+    real = os.path.realpath(path)
     try:
-        with open(path, "rb") as f:
-            return f.read(max_bytes)
+        with open(real, "rb") as f:
+            fst = os.fstat(f.fileno())
+            data = f.read()
     except OSError:
-        return b""
+        return [], None, b""
+    head = data[:64]
+    last_nl = data.rfind(b"\n")
+    has_trailing_partial = last_nl < len(data) - 1
+    parse_buf = data[: last_nl + 1] if last_nl >= 0 else b""
+    rows = []
+    for raw_ln in parse_buf.splitlines():
+        ln = raw_ln.decode("utf-8", errors="replace").strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if row_filter is not None and not row_filter(obj):
+            continue
+        rows.append(obj)
+    if has_trailing_partial:
+        tail_ln = data[last_nl + 1 :].decode("utf-8", errors="replace").strip()
+        if tail_ln:
+            try:
+                obj = json.loads(tail_ln)
+                if row_filter is None or row_filter(obj):
+                    rows.append(obj)
+            except Exception:
+                pass
+        # Do not cache a snapshot with an unterminated trailing line.
+        return rows, None, head
+    consumed = last_nl + 1 if last_nl >= 0 else 0
+    snap_key = (real, fst.st_mtime_ns, consumed, getattr(fst, "st_ino", 0))
+    return rows, snap_key, head
 
 
 def _try_incremental_jsonl_append(path, prev_key, prev_rows, prev_head, cur_key, row_filter=None):
@@ -964,7 +1196,7 @@ def _try_incremental_jsonl_append(path, prev_key, prev_rows, prev_head, cur_key,
             if f.read(1) != b"\n":
                 return None
             delta = f.read(cur_size - prev_size)
-        if not delta or not delta.endswith(b"\n"):
+        if not delta or len(delta) != (cur_size - prev_size) or not delta.endswith(b"\n"):
             return None
         appended = []
         for ln in delta.decode("utf-8", errors="replace").splitlines():
@@ -1046,24 +1278,25 @@ def load_monitor_rows_cached(monitor_log=None):
             prev_rows = _MON_ROWS_CACHE["rows"]
             prev_head = _MON_ROWS_CACHE.get("head") or b""
 
+    mon_filter = lambda obj: not (
+        isinstance(obj, dict) and obj.get("ok") is True and not agy_monitor.is_valid_ok_record(obj)
+    )
     inc = _try_incremental_jsonl_append(
         target,
         prev_key,
         prev_rows,
         prev_head,
         key,
-        row_filter=lambda obj: not (
-            isinstance(obj, dict) and obj.get("ok") is True and not agy_monitor.is_valid_ok_record(obj)
-        ),
+        row_filter=mon_filter,
     )
     if inc is not None:
         rows, head = inc
+        store_key = key
     else:
-        rows = agy_monitor.load_monitor_rows(target)
-        head = _read_file_head(target) if key is not None else b""
-    if key is not None:
+        rows, store_key, head = _load_jsonl_snapshot(target, row_filter=mon_filter)
+    if store_key is not None:
         with _RUNTIME_CACHE_LOCK:
-            _MON_ROWS_CACHE["key"] = key
+            _MON_ROWS_CACHE["key"] = store_key
             _MON_ROWS_CACHE["rows"] = rows
             _MON_ROWS_CACHE["head"] = head
     return rows
@@ -1087,12 +1320,12 @@ def load_raw_ledger_cached(ledger_path=None):
     inc = _try_incremental_jsonl_append(target, prev_key, prev_rows, prev_head, key)
     if inc is not None:
         rows, head = inc
+        store_key = key
     else:
-        rows = load_entries(target)
-        head = _read_file_head(target) if key is not None else b""
-    if key is not None:
+        rows, store_key, head = _load_jsonl_snapshot(target)
+    if store_key is not None:
         with _RUNTIME_CACHE_LOCK:
-            _LEDGER_RAW_CACHE["key"] = key
+            _LEDGER_RAW_CACHE["key"] = store_key
             _LEDGER_RAW_CACHE["rows"] = rows
             _LEDGER_RAW_CACHE["head"] = head
     return rows
@@ -1287,9 +1520,12 @@ def _read_transcript_billed_steps_cached(tp, mtime_ns, size):
                     step_idx = int(obj["step_index"])
                 except (TypeError, ValueError):
                     continue
-                in_t = int(obj.get("input_tokens") or 0)
-                cr_t = int(obj.get("cache_read_tokens") or 0)
-                out_t = int(obj.get("output_tokens") or 0)
+                try:
+                    in_t = int(obj.get("input_tokens") or 0)
+                    cr_t = int(obj.get("cache_read_tokens") or 0)
+                    out_t = int(obj.get("output_tokens") or 0)
+                except (TypeError, ValueError):
+                    continue
                 if in_t <= 0 and cr_t <= 0 and out_t <= 0:
                     continue
                 at_str = str(obj.get("created_at") or "").strip()
@@ -1561,9 +1797,12 @@ def _collect_untracked_from_transcript(conv_uuid, tp, rec_steps, rec_wins, works
                 except (TypeError, ValueError):
                     continue
                 at_str = str(obj.get("created_at") or "").strip()
-                in_t = int(obj.get("input_tokens") or 0)
-                cr_t = int(obj.get("cache_read_tokens") or 0)
-                out_t = int(obj.get("output_tokens") or 0)
+                try:
+                    in_t = int(obj.get("input_tokens") or 0)
+                    cr_t = int(obj.get("cache_read_tokens") or 0)
+                    out_t = int(obj.get("output_tokens") or 0)
+                except (TypeError, ValueError):
+                    continue
                 billed = (in_t > 0 or cr_t > 0 or out_t > 0)
                 ep = parse_iso_epoch(at_str)
                 item = {
@@ -1842,6 +2081,20 @@ def sync_untracked_transcripts(
         }
 
 
+def _ledger_row_identity(r):
+    try:
+        ts_val = round(float(r.get("ts") or 0.0), 3)
+    except (TypeError, ValueError):
+        ts_val = 0.0
+    return (
+        str(r.get("conversationId") or ""),
+        str(r.get("startIso") or ""),
+        str(r.get("endIso") or ""),
+        ts_val,
+        str(r.get("model") or ""),
+    )
+
+
 def run_backfill():
     brain_map = {}
     uuid_path_map = {}
@@ -1854,12 +2107,14 @@ def run_backfill():
 
     rows = load_entries()
     rec_steps_map, _, _ = _collect_recorded_index(rows)
+    patches = []
     updated = 0
     enriched = 0
     already = 0
     unmatched = 0
 
     for r in rows:
+        ident = _ledger_row_identity(r)
         tok = r.get("tokens")
         if isinstance(tok, dict) and int(tok.get("billedSteps") or 0) > 0:
             already += 1
@@ -1882,12 +2137,18 @@ def run_backfill():
                     _ch, models_list, sw_calls, err_steps, sub_calls = enrich_turn_steps_from_transcript(
                         tp_cand, tsteps, tok.get("stepStart"), tok.get("stepEnd")
                     )
-                    tok["models"] = models_list
-                    tok["searchWebCalls"] = sw_calls
-                    tok["errorSteps"] = err_steps
-                    tok["subagentCalls"] = sub_calls
-                    if full_uuid and not r.get("conversationUuid"):
-                        r["conversationUuid"] = full_uuid
+                    patches.append((
+                        "enrich",
+                        ident,
+                        {
+                            "models": models_list,
+                            "searchWebCalls": sw_calls,
+                            "errorSteps": err_steps,
+                            "subagentCalls": sub_calls,
+                            "conversationUuid": full_uuid,
+                            "tokenSteps": tsteps,
+                        },
+                    ))
                     enriched += 1
             continue
 
@@ -1912,10 +2173,16 @@ def run_backfill():
                 break
 
         if matched_summary:
-            r["startTs"] = round(float(start_ep), 3)
-            r["conversationUuid"] = matched_uuid
-            r["tokens"] = matched_summary
-            r["tokenSteps"] = matched_steps
+            patches.append((
+                "backfill",
+                ident,
+                {
+                    "startTs": round(float(start_ep), 3),
+                    "conversationUuid": matched_uuid,
+                    "tokens": matched_summary,
+                    "tokenSteps": matched_steps,
+                },
+            ))
             for st_item in matched_steps:
                 if isinstance(st_item, dict) and st_item.get("step") is not None:
                     s_key = _step_identity_key(st_item["step"], st_item.get("at") or "")
@@ -1925,12 +2192,47 @@ def run_backfill():
         else:
             unmatched += 1
 
-    if updated > 0 or enriched > 0:
+    if patches:
         with file_lock(LEDGER_PATH + ".lock", timeout_sec=10.0):
-            if os.path.exists(LEDGER_PATH):
-                shutil.copy2(LEDGER_PATH, LEDGER_PATH + ".bak")
-            content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-            atomic_write_text(LEDGER_PATH, content)
+            latest_rows = load_entries(LEDGER_PATH)
+            id_to_indices = {}
+            for li, lr in enumerate(latest_rows):
+                id_to_indices.setdefault(_ledger_row_identity(lr), []).append(li)
+            applied_updated = 0
+            applied_enriched = 0
+            for kind, ident, data in patches:
+                idxs = id_to_indices.get(ident) or []
+                if len(idxs) != 1:
+                    continue
+                target_r = latest_rows[idxs[0]]
+                if kind == "backfill":
+                    t_tok = target_r.get("tokens")
+                    if isinstance(t_tok, dict) and int(t_tok.get("billedSteps") or 0) > 0:
+                        continue
+                    target_r["startTs"] = data["startTs"]
+                    target_r["conversationUuid"] = data["conversationUuid"]
+                    target_r["tokens"] = data["tokens"]
+                    target_r["tokenSteps"] = data["tokenSteps"]
+                    applied_updated += 1
+                elif kind == "enrich":
+                    t_tok = target_r.get("tokens")
+                    if not isinstance(t_tok, dict) or int(t_tok.get("billedSteps") or 0) <= 0:
+                        continue
+                    t_tok["models"] = data["models"]
+                    t_tok["searchWebCalls"] = data["searchWebCalls"]
+                    t_tok["errorSteps"] = data["errorSteps"]
+                    t_tok["subagentCalls"] = data["subagentCalls"]
+                    target_r["tokenSteps"] = data["tokenSteps"]
+                    if data["conversationUuid"] and not target_r.get("conversationUuid"):
+                        target_r["conversationUuid"] = data["conversationUuid"]
+                    applied_enriched += 1
+            if applied_updated > 0 or applied_enriched > 0:
+                if os.path.exists(LEDGER_PATH):
+                    shutil.copy2(LEDGER_PATH, LEDGER_PATH + ".bak")
+                content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in latest_rows)
+                atomic_write_text(LEDGER_PATH, content)
+            updated = applied_updated
+            enriched = applied_enriched
 
     sync_res = sync_untracked_transcripts(
         ledger_path=LEDGER_PATH,
@@ -2642,9 +2944,10 @@ def calibrate_weekly_model_rates(
         s_ep = r.get("startTs") or parse_iso_epoch(r.get("startIso"))
         e_ep = r.get("ts") or parse_iso_epoch(r.get("endIso"))
         mix_ts = float(s_ep if s_ep is not None else (e_ep if e_ep is not None else 0.0))
+        is_3p_mu = is_third_party_model(mu)
         known_est = 0.0
         for mk in by_m:
-            if mk == mu:
+            if mk == mu or is_third_party_model(mk) != is_3p_mu:
                 continue
             r_mk, _, _ = resolve_model_rate(
                 mk, rates_weekly, at_ts=mix_ts, rate_schedules=rate_schedules
@@ -2827,9 +3130,10 @@ def _compute_pool_active_and_span(
         latest_ep = cur_ep
         s5_clean, e5_clean, ep5_set = [], [], set()
 
+        pool_name = "gemini" if is_gemini else "claude_gpt"
         for r in c_rows:
-            r_est = row_theoretical_weekly(
-                r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+            r_est = row_pool_theoretical_weekly(
+                r, pool_name, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
             )
             if r_est is not None:
                 c_est += r_est
@@ -2939,29 +3243,29 @@ def summarize_period(
         if r.get("_any_false_reset"):
             false_reset_count += 1
 
-        is_3p = is_third_party_model(r.get("model"))
         turns += 1
         step_cnt = int(r.get("invocations", 1))
         steps += step_cnt
-        if is_3p:
-            cg_turns += 1
-            cg_steps += step_cnt
 
         tok = r.get("tokens") or {}
         in_tok += int(tok.get("input") or 0)
         cr_tok += int(tok.get("cacheRead") or 0)
         out_tok += int(tok.get("output") or 0)
 
-        r_est, is_est_fb, _ = row_theoretical_weekly_info(
+        pool_est = row_theoretical_weekly_by_pool(
             r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
         )
-        if r_est is not None:
-            if is_est_fb:
+        if pool_est["hasCg"]:
+            cg_turns += 1
+            cg_steps += pool_est["cgSteps"]
+        if pool_est["hasGem"] and pool_est["gemini"] is not None:
+            local_est_gw += pool_est["gemini"]
+            if pool_est["hasFallbackGem"]:
                 has_fallback_est = True
-            if is_3p:
-                local_est_cw += r_est
-            else:
-                local_est_gw += r_est
+        if pool_est["hasCg"] and pool_est["claude_gpt"] is not None:
+            local_est_cw += pool_est["claude_gpt"]
+            if pool_est["hasFallbackCg"]:
+                has_fallback_est = True
 
         valid_items.append((start_dt, end_dt, r))
 
@@ -2971,7 +3275,7 @@ def summarize_period(
         valid_items,
         "gemini_weekly",
         weekly_rates,
-        model_filter=lambda r: not is_third_party_model(r.get("model")),
+        model_filter=lambda r: _row_has_pool(r, "gemini"),
         five_h_to_weekly=five_h_to_weekly,
         rate_preset=rate_preset,
         rate_schedules=rate_schedules,
@@ -2980,7 +3284,7 @@ def summarize_period(
         valid_items,
         "claude_gpt_weekly",
         weekly_rates,
-        model_filter=lambda r: is_third_party_model(r.get("model")),
+        model_filter=lambda r: _row_has_pool(r, "claude_gpt"),
         five_h_to_weekly=five_h_to_weekly,
         rate_preset=rate_preset,
         rate_schedules=rate_schedules,
@@ -3450,6 +3754,88 @@ def detect_quota_week_start(
     return fallback_dt
 
 
+def local_weekly_in_range(
+    ledger_rows,
+    weekly_rates,
+    t_start,
+    t_end=None,
+    pool="gemini",
+    rate_preset="none",
+    rate_schedules=None,
+):
+    """
+    Sum local theoretical weekly quota spend for turns overlapping `(t_start, t_end]`
+    (or `(t_start, +inf)` when `t_end` is None), splitting straddling turns by step timestamps.
+    """
+    want_3p = pool == "claude_gpt"
+    tot = 0.0
+    for r in ledger_rows or []:
+        if r.get("status") == "long_gap":
+            continue
+        e_ep = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or 0.0)
+        if e_ep <= t_start:
+            continue
+        s_ep = float(r.get("startTs") or parse_iso_epoch(r.get("startIso")) or e_ep)
+        if t_end is not None and s_ep > t_end:
+            continue
+        if s_ep > t_start and (t_end is None or e_ep <= t_end):
+            tot += float(
+                row_pool_theoretical_weekly(
+                    r, pool, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+                )
+                or 0.0
+            )
+            continue
+        # Straddling turn: sum only steps inside (t_start, t_end]
+        tsteps = r.get("tokenSteps") or []
+        hook_m = str(r.get("model") or "auto").strip()
+        step_tot = 0.0
+        has_step_ts = False
+        for st in tsteps:
+            if not isinstance(st, dict):
+                continue
+            at_ep = parse_iso_epoch(st.get("at"))
+            if at_ep is None:
+                continue
+            has_step_ts = True
+            if at_ep <= t_start or (t_end is not None and at_ep > t_end):
+                continue
+            sm = str(st.get("model") or hook_m or "auto").strip()
+            if is_third_party_model(sm) != want_3p:
+                continue
+            wr, _, _ = resolve_model_rate(
+                sm,
+                weekly_rates,
+                rate_preset=rate_preset,
+                at_ts=at_ep,
+                rate_schedules=rate_schedules,
+            )
+            if wr is not None:
+                step_tot += eq_input_1m(
+                    {
+                        "input": st.get("in", 0),
+                        "cacheRead": st.get("cache", 0),
+                        "output": st.get("out", 0),
+                    }
+                ) * float(wr)
+        if has_step_ts:
+            tot += step_tot
+        else:
+            full_v = float(
+                row_pool_theoretical_weekly(
+                    r, pool, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+                )
+                or 0.0
+            )
+            if full_v > 0.0:
+                ov_s = max(s_ep, t_start)
+                ov_e = e_ep if t_end is None else min(e_ep, t_end)
+                if ov_e > ov_s:
+                    frac = max(0.0, min(1.0, (ov_e - ov_s) / max(1.0, e_ep - s_ep)))
+                    tot += full_v * frac
+    return tot
+
+
 def apply_local_token_correction(
     clean_rows,
     ledger_rows,
@@ -3471,8 +3857,52 @@ def apply_local_token_correction(
     if not clean_rows:
         return [], {"tokenCorrectedGw": 0.0, "pendingPreReservationGw": 0.0}
 
+    import agy_monitor
+
     ratio = float(five_h_to_weekly or FIVE_H_TO_WEEKLY)
     pre_unit = max(0.05, 1.0 - ratio)
+
+    def _assign_dgw_split(ck, dg):
+        ck["dgw"] = dg
+        if dg <= 0.0:
+            ck["dgw_offline"] = 0.0
+            ck["dgw_idle_on"] = 0.0
+            ck["dgw_active"] = 0.0
+            return
+        if agy_monitor.is_offline_gap_tick(ck, pool_key="gw"):
+            gap_gw = float((ck.get("pool_gaps") or {}).get("gw") or 0.0)
+            cur_ts = float(ck.get("ts") or 0.0)
+            local_in_gap = (
+                local_weekly_in_range(
+                    ledger_rows,
+                    weekly_rates,
+                    cur_ts - gap_gw,
+                    cur_ts,
+                    pool="gemini",
+                    rate_preset=rate_preset,
+                    rate_schedules=rate_schedules,
+                )
+                if gap_gw > 0.0
+                else 0.0
+            )
+            act_part = min(dg, max(0.0, local_in_gap))
+            if act_part > 0.0:
+                act_part = round(act_part, 6)
+                off_part = round(max(0.0, dg - act_part), 6)
+            else:
+                act_part = 0.0
+                off_part = dg
+            ck["dgw_active"] = act_part
+            ck["dgw_idle_on"] = 0.0
+            ck["dgw_offline"] = off_part
+        elif ck.get("idle"):
+            ck["dgw_offline"] = 0.0
+            ck["dgw_idle_on"] = dg
+            ck["dgw_active"] = 0.0
+        else:
+            ck["dgw_offline"] = 0.0
+            ck["dgw_idle_on"] = 0.0
+            ck["dgw_active"] = dg
 
     out = []
     for c in clean_rows:
@@ -3481,10 +3911,7 @@ def apply_local_token_correction(
         nc["window_resets"] = dict(c.get("window_resets") or {})
         nc["reset_flags"] = dict(c.get("reset_flags") or {})
         dgw = float(nc.get("dgw") or 0.0)
-        is_off = bool((nc["pool_gaps"].get("gw") or 0.0) > 300.0 and nc.get("idle"))
-        nc["dgw_offline"] = dgw if (dgw > 0.0 and is_off) else 0.0
-        nc["dgw_idle_on"] = dgw if (dgw > 0.0 and nc.get("idle") and not is_off) else 0.0
-        nc["dgw_active"] = dgw if (dgw > 0.0 and not nc.get("idle")) else 0.0
+        _assign_dgw_split(nc, dgw)
         nc["token_corrected_gw"] = 0.0
         nc["pending_preres_gw"] = 0.0
         out.append(nc)
@@ -3498,75 +3925,18 @@ def apply_local_token_correction(
                 dg = round(max(0.0, float(ck.get("gw") or 0.0)), 6)
             else:
                 dg = round(max(0.0, float(ck.get("gw") or 0.0) - float(out[k - 1].get("gw") or 0.0)), 6)
-            ck["dgw"] = dg
-            is_off_k = bool((ck["pool_gaps"].get("gw") or 0.0) > 300.0 and ck.get("idle"))
-            ck["dgw_offline"] = dg if (dg > 0.0 and is_off_k) else 0.0
-            ck["dgw_idle_on"] = dg if (dg > 0.0 and ck.get("idle") and not is_off_k) else 0.0
-            ck["dgw_active"] = dg if (dg > 0.0 and not ck.get("idle")) else 0.0
+            _assign_dgw_split(ck, dg)
 
     def _local_gemini_weekly_after(t_pre_val):
-        tot = 0.0
-        for r in ledger_rows or []:
-            if r.get("status") == "long_gap":
-                continue
-            e_ep = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or 0.0)
-            if e_ep <= t_pre_val:
-                continue
-            s_ep = float(r.get("startTs") or parse_iso_epoch(r.get("startIso")) or e_ep)
-            if s_ep >= t_pre_val:
-                if is_third_party_model(r.get("model")):
-                    continue
-                tot += float(
-                    row_theoretical_weekly(
-                        r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
-                    )
-                    or 0.0
-                )
-                continue
-            # Straddling turn (s_ep < t_pre_val < e_ep): sum only steps after t_pre_val
-            tsteps = r.get("tokenSteps") or []
-            hook_m = str(r.get("model") or "auto").strip()
-            step_tot = 0.0
-            has_step_ts = False
-            for st in tsteps:
-                if not isinstance(st, dict):
-                    continue
-                at_ep = parse_iso_epoch(st.get("at"))
-                if at_ep is None:
-                    continue
-                has_step_ts = True
-                if at_ep <= t_pre_val:
-                    continue
-                sm = str(st.get("model") or hook_m or "auto").strip()
-                if is_third_party_model(sm):
-                    continue
-                wr, _, _ = resolve_model_rate(
-                    sm,
-                    weekly_rates,
-                    rate_preset=rate_preset,
-                    at_ts=at_ep,
-                    rate_schedules=rate_schedules,
-                )
-                if wr is not None:
-                    step_tot += eq_input_1m(
-                        {
-                            "input": st.get("in", 0),
-                            "cacheRead": st.get("cache", 0),
-                            "output": st.get("out", 0),
-                        }
-                    ) * float(wr)
-            if has_step_ts:
-                tot += step_tot
-            elif not is_third_party_model(r.get("model")):
-                full_v = float(
-                    row_theoretical_weekly(
-                        r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
-                    )
-                    or 0.0
-                )
-                frac = max(0.0, min(1.0, (e_ep - t_pre_val) / max(1.0, e_ep - s_ep)))
-                tot += full_v * frac
-        return tot
+        return local_weekly_in_range(
+            ledger_rows,
+            weekly_rates,
+            t_pre_val,
+            t_end=None,
+            pool="gemini",
+            rate_preset=rate_preset,
+            rate_schedules=rate_schedules,
+        )
 
     # --- Rule B: Live tail un-settled Gemini pre-reservation correction ---
     tail_ts = float(out[-1]["ts"])
@@ -3579,6 +3949,8 @@ def apply_local_token_correction(
             gap = float(out[seg_start]["ts"]) - float(out[seg_start - 1]["ts"])
             if gap > 300.0 or (tail_ts - float(out[seg_start]["ts"])) > 6.0 * 3600.0:
                 break
+        if "account_switch" in (out[seg_start].get("events") or ()):
+            break
         seg_start -= 1
     seg = out[seg_start:]
     has_5h_pool = any(
@@ -3787,12 +4159,12 @@ def apply_local_token_correction(
 
     gem_turns = []
     for r in ledger_rows or []:
-        if r.get("status") == "long_gap" or is_third_party_model(r.get("model")):
+        if r.get("status") == "long_gap":
             continue
         s_ep = float(r.get("startTs") or parse_iso_epoch(r.get("startIso")) or 0.0)
         e_ep = float(r.get("ts") or parse_iso_epoch(r.get("endIso")) or s_ep)
-        est = row_theoretical_weekly(
-            r, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+        est = row_pool_theoretical_weekly(
+            r, "gemini", weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
         )
         if e_ep > 0.0 and est is not None and est > 0.0:
             gem_turns.append((s_ep, e_ep, float(est)))
@@ -3846,7 +4218,7 @@ def apply_local_token_correction(
 
         for idx in cand_indices:
             c = out[idx]
-            if c["dgw_idle_on"] <= 1e-4:
+            if c["dgw_idle_on"] <= 1e-4 or agy_monitor.is_offline_gap_tick(c, pool_key="gw"):
                 continue
             dt_before = s_start - c["ts"]
             in_pre = 0.0 <= dt_before <= 600.0
@@ -4465,7 +4837,9 @@ def main():
     import agy_monitor
 
     if args.unclaim_legacy:
-        set_legacy_account_alias("", path=ACCOUNTS_PATH, disable_auto_claim=True)
+        if not set_legacy_account_alias("", path=ACCOUNTS_PATH, disable_auto_claim=True):
+            safe_print("解除历史未标记数据绑定失败：无法写入 accounts.json。")
+            sys.exit(1)
         clear_shared_runtime_caches()
         safe_print("已解除历史未标记数据绑定，旧数据已恢复独立显示为 `legacy`。")
         return
@@ -4483,13 +4857,15 @@ def main():
         all_mon_cl = agy_monitor.load_monitor_rows()
         all_led_cl = load_entries()
         target_req = None if str(args.claim_legacy).strip().lower() == "auto" else str(args.claim_legacy).strip()
-        target_aid = resolve_active_account_id(
+        target_aid, err_cl = resolve_existing_real_account(
             target_req, mon_rows=all_mon_cl, ledger_rows=all_led_cl, live_snap=live_snap_cl
         )
-        if not target_aid or target_aid == LEGACY_ACCOUNT_ID:
-            safe_print("未识别到可认领历史数据的真实账号，请先登录 Antigravity 或通过 `--claim-legacy <accountId>` 指定。")
-            return
-        set_legacy_account_alias(target_aid, path=ACCOUNTS_PATH, disable_auto_claim=False)
+        if err_cl or not target_aid:
+            safe_print(f"认领历史数据失败 ({err_cl or 'invalid_account'})：请通过 `--claim-legacy <accountId>` 指定已存在的真实账号。")
+            sys.exit(1)
+        if not set_legacy_account_alias(target_aid, path=ACCOUNTS_PATH, disable_auto_claim=False):
+            safe_print("认领历史数据失败：无法写入 accounts.json。")
+            sys.exit(1)
         clear_shared_runtime_caches()
         safe_print(f"已将历史未标记数据非破坏性归入账号: {target_aid}（随时可通过 `--unclaim-legacy` 撤销）。")
         return
@@ -4810,12 +5186,11 @@ def main():
         live_steps = 0
         for lr in live_rows:
             live_steps += int((lr.get("tokens") or {}).get("billedSteps") or 0)
-            if not is_third_party_model(lr.get("model")):
-                est_v = row_theoretical_weekly(
-                    lr, weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
-                )
-                if est_v:
-                    live_est_gw += float(est_v)
+            est_v = row_pool_theoretical_weekly(
+                lr, "gemini", weekly_rates, rate_preset=rate_preset, rate_schedules=rate_schedules
+            )
+            if est_v:
+                live_est_gw += float(est_v)
 
         raw_clean = (
             base_clean

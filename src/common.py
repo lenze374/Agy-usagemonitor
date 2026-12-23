@@ -30,6 +30,7 @@ except ImportError:
 from paths import ACCOUNTS_PATH, SIDECAR_STATE_PATH
 
 LEGACY_ACCOUNT_ID = "legacy"
+UNKNOWN_ACCOUNT_ID = "__unknown__"
 _USER_STATUS_CACHE_LOCK = threading.Lock()
 _USER_STATUS_CACHE = {}
 _USER_STATUS_TTL_SEC = 10.0
@@ -355,7 +356,9 @@ def get_legacy_account_alias(path=None):
 def row_account_id(row, legacy_alias=None):
     """
     Return normalized accountId for a ledger/monitor row.
-    Untagged historical rows map to `legacyAccountId` (if bound in `accounts.json`) or `'legacy'`.
+    Untagged historical rows (missing or empty `accountId`) map to `legacyAccountId`
+    (if bound in `accounts.json`) or `'legacy'`. Explicit `UNKNOWN_ACCOUNT_ID`
+    (`'__unknown__'`) is preserved verbatim and never mapped to `legacyAccountId`.
     """
     val = str((row or {}).get("accountId") or "").strip()
     if val:
@@ -471,11 +474,13 @@ def load_accounts_registry(path=ACCOUNTS_PATH):
 def set_legacy_account_alias(account_id, path=ACCOUNTS_PATH, disable_auto_claim=None):
     """
     Non-destructively bind (or unbind with `account_id=''`) untagged historical records
-    to a real account in `accounts.json`. Strictly fail-open and reversible.
+    to a real account in `accounts.json`. Returns `True` on successful write, `False` otherwise.
     """
     if not path:
-        return ""
+        return False
     aid = str(account_id or "").strip()
+    if aid == UNKNOWN_ACCOUNT_ID:
+        return False
     if aid == LEGACY_ACCOUNT_ID:
         aid = ""
     try:
@@ -491,9 +496,9 @@ def set_legacy_account_alias(account_id, path=ACCOUNTS_PATH, disable_auto_claim=
                 reg["legacyAutoClaimDisabled"] = True
             atomic_write_text(path, json.dumps(reg, indent=2, ensure_ascii=False) + "\n")
     except Exception:
-        return ""
+        return False
     clear_legacy_alias_cache()
-    return aid
+    return True
 
 
 def _find_last_untagged_monitor_row(mon_rows=None, monitor_log=None):
@@ -598,7 +603,7 @@ def maybe_auto_claim_legacy_account(
     O(1) no-op once claimed or when auto-claim was explicitly disabled.
     """
     aid = str(account_id or "").strip()
-    if not aid or aid == LEGACY_ACCOUNT_ID or not isinstance(live_pools, dict) or not live_pools:
+    if not aid or aid in (LEGACY_ACCOUNT_ID, UNKNOWN_ACCOUNT_ID) or not isinstance(live_pools, dict) or not live_pools:
         return ""
     if not accounts_path:
         return ""
@@ -675,7 +680,7 @@ def maybe_auto_claim_legacy_account(
 
     if not matched:
         return ""
-    return set_legacy_account_alias(aid, path=accounts_path, disable_auto_claim=False)
+    return aid if set_legacy_account_alias(aid, path=accounts_path, disable_auto_claim=False) else ""
 
 
 def record_account_seen(
@@ -689,7 +694,7 @@ def record_account_seen(
 ):
     """Atomically upsert masked account metadata in `accounts.json` (fail-open)."""
     aid = str(account_id or "").strip()
-    if not aid or aid == LEGACY_ACCOUNT_ID or not path:
+    if not aid or aid in (LEGACY_ACCOUNT_ID, UNKNOWN_ACCOUNT_ID) or not path:
         return False
     cur_ts = float(now_ts) if now_ts is not None else time.time()
     cur_iso = datetime.fromtimestamp(cur_ts).astimezone().isoformat(timespec="seconds")

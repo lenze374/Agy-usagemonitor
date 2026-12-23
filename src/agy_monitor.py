@@ -23,6 +23,7 @@ if SRC_DIR not in sys.path:
 
 from common import (
     LEGACY_ACCOUNT_ID,
+    UNKNOWN_ACCOUNT_ID,
     disp_width,
     ensure_utf8_stdio,
     fetch_quota_best,
@@ -215,7 +216,7 @@ def run_tick():
                 billing_mode="paygo",
                 now_ts=now_ts,
             )
-        eff_aid = acct_id or LEGACY_ACCOUNT_ID
+        eff_aid = acct_id or UNKNOWN_ACCOUNT_ID
         last_any = read_last_ok_record(monitor_log=MONITOR_LOG, account_id=None)
         account_switched = bool(last_any is not None and row_account_id(last_any) != eff_aid)
         rec = {
@@ -237,9 +238,8 @@ def run_tick():
             "dcw": 0.0,
             "events": ["account_switch"] if account_switched else [],
             "resets": {"g5": "", "gw": "", "c5": "", "cw": ""},
+            "accountId": eff_aid,
         }
-        if acct_id:
-            rec["accountId"] = acct_id
         if plan:
             rec["plan"] = plan
     else:
@@ -265,7 +265,7 @@ def run_tick():
                 accounts_path=ACCOUNTS_PATH,
                 now_ts=now_ts,
             )
-        eff_aid = acct_id or LEGACY_ACCOUNT_ID
+        eff_aid = acct_id or UNKNOWN_ACCOUNT_ID
 
         g5 = (wins.get("gemini_5h") or {}).get("used", 0.0)
         gw = (wins.get("gemini_weekly") or {}).get("used", 0.0)
@@ -389,9 +389,8 @@ def run_tick():
             "dcw": dcw,
             "events": events,
             "resets": resets,
+            "accountId": eff_aid,
         }
-        if acct_id:
-            rec["accountId"] = acct_id
         if plan:
             rec["plan"] = plan
         if extra_pools:
@@ -1118,6 +1117,35 @@ def _slice_timeline_by_ts(full_timeline, since_ts=None, until_ts=None):
     return full_timeline[start:end]
 
 
+def is_offline_gap_tick(item, pool_key="gw"):
+    """
+    Return True when a cleaned timeline tick crosses a >300s offline or account-switch gap
+    for `pool_key`. Global `idle` may be False when another account was active right before
+    switching back to this account.
+    """
+    if not isinstance(item, dict):
+        return False
+    pg = item.get("pool_gaps")
+    if isinstance(pg, dict) and pool_key in pg:
+        gap_v = float(pg.get(pool_key) or 0.0)
+    else:
+        gap_v = float(item.get("gap_sec") or 0.0)
+    if gap_v <= 300.0:
+        return False
+    if item.get("idle"):
+        return True
+    evs = item.get("events") or ()
+    if "account_switch" in evs:
+        return True
+    # Preserve active attribution when a local turn is actively running without an account switch
+    # (important for summarize_monitor_rows callers that have no ledger context).
+    if int(item.get("localActive") or 0) > 0:
+        return False
+    if "offline_gap" in item:
+        return bool(item.get("offline_gap"))
+    return True
+
+
 def summarize_clean_rows(raw_rows, full_timeline, since_ts=None, until_ts=None, include_raw_lists=True):
     """Aggregate attribution totals, resets, and corrections from a pre-cleaned timeline."""
     ok_rows = []
@@ -1181,7 +1209,7 @@ def summarize_clean_rows(raw_rows, full_timeline, since_ts=None, until_ts=None, 
         else:
             dgw = item["dgw"]
             if dgw > 0:
-                if item["pool_gaps"]["gw"] > 300.0 and item["idle"]:
+                if is_offline_gap_tick(item, pool_key="gw"):
                     offline_gw_up += dgw
                 elif item["idle"]:
                     online_idle_gw_up += dgw
@@ -1190,7 +1218,7 @@ def summarize_clean_rows(raw_rows, full_timeline, since_ts=None, until_ts=None, 
 
         dcw = item["dcw"]
         if dcw > 0:
-            if item["pool_gaps"]["cw"] > 300.0 and item["idle"]:
+            if is_offline_gap_tick(item, pool_key="cw"):
                 offline_cw_up += dcw
             elif item["idle"]:
                 online_idle_cw_up += dcw
