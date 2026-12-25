@@ -350,6 +350,13 @@ def run_tick():
                     and p_resets.get(k)
                     and not resets[k]
                 )
+                is_inplace_reset = bool(
+                    not is_stale_flap
+                    and cur_r_ep is not None
+                    and prev_r_ep is not None
+                    and abs(cur_r_ep - prev_r_ep) <= 120.0
+                    and _is_inplace_reset_drop(vals_prev[k], vals_cur[k])
+                )
                 r_changed = bool(
                     resets[k]
                     and p_resets.get(k)
@@ -360,6 +367,10 @@ def run_tick():
                 if is_stale_flap:
                     events.append(f"stale_replica:{k}")
                     deltas[k] = 0.0
+                elif is_inplace_reset:
+                    events.append(f"reset:{k}")
+                    events.append(f"in_place_reset:{k}")
+                    deltas[k] = round(vals_cur[k], 6)
                 elif r_changed or is_empty_reset:
                     events.append(f"reset:{k}")
                     deltas[k] = round(vals_cur[k], 6)
@@ -367,7 +378,7 @@ def run_tick():
                     if raw_d < -1e-6:
                         events.append(f"rollback:{k}({raw_d:+.4f}%)")
                     deltas[k] = raw_d
-                if not is_stale_flap and (abs(raw_d) > 1e-6 or r_changed or is_empty_reset):
+                if not is_stale_flap and (abs(raw_d) > 1e-6 or r_changed or is_empty_reset or is_inplace_reset):
                     changed = True
             dg5, dgw, dc5, dcw = deltas["g5"], deltas["gw"], deltas["c5"], deltas["cw"]
 
@@ -680,6 +691,44 @@ def _pair_gemini_prereservations(ok_rows, win_data, five_h_to_weekly=0.25):
     return paired_flags, unmatched_open_gw, unmatched_refund_gw
 
 
+def _is_inplace_reset_drop(prev_v, cur_v):
+    """Return True if a sharp downward drop with unchanged resetsAt indicates an in-place reset."""
+    return bool(
+        (prev_v >= 8.0 and cur_v <= 0.5)
+        or (prev_v >= 10.0 and cur_v <= 1.0)
+        or ((prev_v - cur_v) >= 15.0 and cur_v <= max(5.0, prev_v * 0.25))
+    )
+
+
+def _is_sustained_inplace_reset(kept, ki, prev_v, cur_v, ep, win_thresh=120.0, lookahead=10):
+    """Return True if a same-resetsAt sharp drop at `kept[ki]` is sustained rather than a brief phantom dip."""
+    n = len(kept)
+    low_ceiling = min(prev_v - 5.0, max(cur_v + 10.0, prev_v * 0.5))
+    low_cnt = 0
+    rebound_cnt = 0
+    rebound_after_last_low = 0
+    seen_same_win = 0
+    end_j = min(n, ki + 1 + lookahead)
+    for j in range(ki + 1, end_j):
+        _, _, v_j, ep_j, _, _ = kept[j]
+        if ep_j is not None and ep is not None and abs(ep_j - ep) > win_thresh:
+            break
+        seen_same_win += 1
+        if v_j <= low_ceiling:
+            low_cnt += 1
+            rebound_after_last_low = 0
+        elif v_j >= prev_v - 5.0:
+            rebound_cnt += 1
+            rebound_after_last_low += 1
+    if seen_same_win == 0:
+        return True
+    if low_cnt == 0 and rebound_cnt >= 1:
+        return False
+    if rebound_cnt >= 2 and rebound_after_last_low >= 2 and rebound_after_last_low > low_cnt:
+        return False
+    return low_cnt >= 1
+
+
 def _is_phantom_reset_candidate(ok_rows, idx, pk, cur_ep, max_ep, lookahead=20):
     """Return True if a forward/empty reset candidate at `idx` immediately reverts to `<= max_ep`."""
     n = len(ok_rows)
@@ -744,6 +793,7 @@ def _clean_single_account_timeline(ok_rows, five_h_to_weekly=0.25, legacy_alias=
     pool_keys = ("g5", "gw", "c5", "cw")
     per_pool_data = {pk: [None] * n_rows for pk in pool_keys}
     win_data = {}
+    win_inplace_map = {}
 
     # Stage A: stale-replica filtering, window splitting, and Pass-1 dip repair
     for pk in pool_keys:
@@ -800,20 +850,56 @@ def _clean_single_account_timeline(ok_rows, five_h_to_weekly=0.25, legacy_alias=
 
         if not kept:
             win_data[pk] = []
+            win_inplace_map[pk] = []
             continue
 
         windows = []
+        win_inplace_flags = []
         cur_win = []
+        cur_win_inplace = False
         prev_ep = None
         prev_v = None
-        for item in kept:
+        for ki, item in enumerate(kept):
             idx, ts_val, v, ep, ev_reset, res_s = item
             is_win_reset = False
+            is_inplace_reset = False
             is_stale_bounce_drop = False
             if cur_win:
                 if ep is not None and prev_ep is not None:
                     if (ep - prev_ep) > win_thresh and (prev_v > 1e-6 and v < prev_v - 1e-6):
                         is_win_reset = True
+                    elif abs(ep - prev_ep) <= win_thresh and prev_v is not None:
+                        bounce_hi = 3.0 if v < 1.0 else max(3.0, v + 10.0)
+                        bounce_lo = 1.0 if v < 1.0 else (v + 1.0)
+                        if len(windows) > 0 and prev_v >= bounce_hi:
+                            # Guard against brief post-reset stale-replica bounces (<=5 ticks / <=15m)
+                            high_tail_start = None
+                            for b_i in range(len(cur_win) - 1, -1, -1):
+                                if cur_win[b_i][2] >= bounce_hi:
+                                    high_tail_start = b_i
+                                elif cur_win[b_i][2] <= bounce_lo:
+                                    break
+                                else:
+                                    high_tail_start = None
+                                    break
+                            if (
+                                high_tail_start is not None
+                                and high_tail_start > 0
+                                and cur_win[high_tail_start - 1][2] <= bounce_lo
+                                and (len(cur_win) - high_tail_start) <= 5
+                                and (ts_val - cur_win[high_tail_start][1]) <= 900.0
+                            ):
+                                is_stale_bounce_drop = True
+                                del cur_win[high_tail_start:]
+                        if (
+                            not is_stale_bounce_drop
+                            and _is_inplace_reset_drop(prev_v, v)
+                            and _is_sustained_inplace_reset(
+                                kept, ki, prev_v, v, ep, win_thresh=win_thresh
+                            )
+                        ):
+                            is_win_reset = True
+                            is_inplace_reset = True
                 elif ep is None and prev_v is not None and (
                     (prev_v > 3.0 and v < 1.0)
                     or (prev_ep is not None and prev_v > 0.1 and v < 1e-4)
@@ -849,7 +935,9 @@ def _clean_single_account_timeline(ok_rows, five_h_to_weekly=0.25, legacy_alias=
                 continue
             if is_win_reset:
                 windows.append(cur_win)
+                win_inplace_flags.append(cur_win_inplace)
                 cur_win = [item]
+                cur_win_inplace = bool(is_inplace_reset)
             else:
                 cur_win.append(item)
             if ep is not None:
@@ -857,6 +945,8 @@ def _clean_single_account_timeline(ok_rows, five_h_to_weekly=0.25, legacy_alias=
             prev_v = v
         if cur_win:
             windows.append(cur_win)
+            win_inplace_flags.append(cur_win_inplace)
+        win_inplace_map[pk] = win_inplace_flags
 
         v1_windows = []
         for w in windows:
@@ -944,9 +1034,11 @@ def _clean_single_account_timeline(ok_rows, five_h_to_weekly=0.25, legacy_alias=
                             aligned[k] = max(va, min(aligned[k], vb))
 
             win_confirmed = (wi == 0 or wn >= 2)
+            win_is_inplace = bool((win_inplace_map.get(pk) or [])[wi]) if wi < len(win_inplace_map.get(pk) or []) else False
             for i, (orig_idx, ts_val, _raw_v, _ep, ev_reset, res_s) in enumerate(w):
                 cv = aligned[i]
                 is_win_reset = wi > 0 and i == 0
+                is_inplace_tick = bool(is_win_reset and win_is_inplace)
                 if wi == 0 and i == 0:
                     cd = 0.0
                     gap_sec = 0.0
@@ -958,7 +1050,16 @@ def _clean_single_account_timeline(ok_rows, five_h_to_weekly=0.25, legacy_alias=
                     gap_sec = max(0.0, ts_val - last_ts) if last_ts is not None else 0.0
 
                 reset_flag = is_win_reset
-                per_pool_data[pk][orig_idx] = (cv, cd, gap_sec, is_win_reset, reset_flag, res_s, win_confirmed)
+                per_pool_data[pk][orig_idx] = (
+                    cv,
+                    cd,
+                    gap_sec,
+                    is_win_reset,
+                    reset_flag,
+                    res_s,
+                    win_confirmed,
+                    is_inplace_tick,
+                )
                 last_clean_v = cv
                 last_ts = ts_val
 
@@ -967,7 +1068,7 @@ def _clean_single_account_timeline(ok_rows, five_h_to_weekly=0.25, legacy_alias=
         last_confirmed = True
         for idx in range(n_rows):
             if per_pool_data[pk][idx] is None:
-                per_pool_data[pk][idx] = (last_carry, 0.0, 0.0, False, False, last_res_s, last_confirmed)
+                per_pool_data[pk][idx] = (last_carry, 0.0, 0.0, False, False, last_res_s, last_confirmed, False)
             else:
                 last_carry = per_pool_data[pk][idx][0]
                 last_res_s = per_pool_data[pk][idx][5]
@@ -1018,6 +1119,12 @@ def _clean_single_account_timeline(ok_rows, five_h_to_weekly=0.25, legacy_alias=
                     "gw": gw_t[3],
                     "c5": c5_t[3],
                     "cw": cw_t[3],
+                },
+                "in_place_resets": {
+                    "g5": bool(g5_t[7]),
+                    "gw": bool(gw_t[7]),
+                    "c5": bool(c5_t[7]),
+                    "cw": bool(cw_t[7]),
                 },
                 "window_confirmed": {
                     "g5": bool(g5_t[6]),

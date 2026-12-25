@@ -1003,11 +1003,15 @@ def _build_external_bursts(
 
     out = []
     for b in reversed(bursts):
-        if b["gwDelta"] < 0.005 and b["cwDelta"] < 0.005 and b["g5Delta"] < 0.05:
+        gw_val = round(b["gwDelta"], 4)
+        cw_val = round(b["cwDelta"], 4)
+        has_gem = bool(b["hasGem"]) and gw_val >= 0.005
+        has_cg = bool(b["hasCg"]) and cw_val >= 0.005
+        if not has_gem and not has_cg:
             continue
-        if b["hasGem"] and b["hasCg"]:
+        if has_gem and has_cg:
             pool = "both"
-        elif b["hasCg"]:
+        elif has_cg:
             pool = "claude_gpt"
         else:
             pool = "gemini"
@@ -1021,10 +1025,10 @@ def _build_external_bursts(
                 "pool": pool,
                 "hasConcurrent": bool(b["hasConcurrent"]),
                 "hasIdleOnline": bool(b["hasIdleOnline"]),
-                "concurrentGwDelta": round(b["concurrentGwDelta"], 4),
-                "gwDelta": round(b["gwDelta"], 4),
-                "g5Delta": round(b["g5Delta"], 4),
-                "cwDelta": round(b["cwDelta"], 4),
+                "concurrentGwDelta": round(b["concurrentGwDelta"], 4) if has_gem else 0.0,
+                "gwDelta": gw_val if has_gem else 0.0,
+                "g5Delta": round(b["g5Delta"], 4) if has_gem else 0.0,
+                "cwDelta": cw_val if has_cg else 0.0,
                 "tickCount": b["tickCount"],
             }
         )
@@ -1033,22 +1037,438 @@ def _build_external_bursts(
     return out
 
 
-def _fmt_human_change_tag(r, c_item, kind):
-    if kind == "offline" and c_item:
-        return f"离线时({agy_monitor._fmt_gap_duration(c_item['gap_sec'])})"
+def _fmt_human_change_tag(
+    r,
+    c_item,
+    kind,
+    reset_pools=None,
+    in_place_pools=None,
+    duration_min=0,
+    conc_gw=0.0,
+    gap_sec=None,
+):
+    if kind == "offline":
+        gs = gap_sec if gap_sec is not None else ((c_item or {}).get("gap_sec") or 0.0)
+        return f"离线时({agy_monitor._fmt_gap_duration(float(gs))})"
     if kind == "reset":
-        return "额度重置"
-    idle_s = r.get("idleSec")
+        pools = list(reset_pools or [])
+        suffix = " (原地)" if in_place_pools else ""
+        if not pools:
+            return f"额度重置{suffix}"
+        key = ",".join(pools)
+        exact = {
+            "gw": "Gemini 周重置",
+            "g5": "Gemini 5h 重置",
+            "cw": "C/G 周重置",
+            "c5": "C/G 5h 重置",
+            "gw,cw": "C/G & Gem 周重置",
+            "g5,c5": "C/G & Gem 5h 重置",
+            "gw,g5": "Gemini 周/5h 重置",
+            "cw,c5": "C/G 周/5h 重置",
+        }
+        if key in exact:
+            return f"{exact[key]}{suffix}"
+        short_map = {"gw": "Gem 周", "g5": "Gem 5h", "cw": "C/G 周", "c5": "C/G 5h"}
+        return f"{' + '.join(short_map.get(p, p) for p in pools)} 重置{suffix}"
+    dur_str = agy_monitor._fmt_gap_duration(duration_min * 60.0) if int(duration_min or 0) >= 2 else ""
+    if kind == "concurrent":
+        d_part = f" · {dur_str}" if dur_str else ""
+        return f"并发外部{d_part} -{float(conc_gw or 0.0):.2f}%"
+    idle_s = (r or {}).get("idleSec")
     if kind == "idle":
+        if dur_str:
+            return f"别人用了 · {dur_str}"
         if idle_s is not None:
             return f"别人用了(闲置{agy_monitor._fmt_gap_duration(float(idle_s))})"
         return "别人用了"
-    act = int(r.get("localActive") or 0)
+    if float(conc_gw or 0.0) >= 0.005:
+        d_part = f" · {dur_str}" if dur_str else ""
+        return f"你正在用{d_part} · 含并发 -{float(conc_gw):.2f}%"
+    if dur_str:
+        return f"你正在用 · {dur_str}"
+    act = int((r or {}).get("localActive") or 0)
     if act > 0 or (idle_s is not None and float(idle_s) <= 65.0):
         return "你正在用"
     if idle_s is not None:
         return f"你刚用完({int(float(idle_s))}秒前)"
     return "你在使用"
+
+
+def _build_recent_changes(clean_win, bursts_win, window, mon_span_days):
+    """
+    Build merged, starvation-free activity log entries for Trends & Split.
+    - Never drops window resets on offline-gap ticks.
+    - Merges consecutive idle runs (gap <= 20m) and active runs (gap <= 15m).
+    - Suppresses sub-display (-0.00%) idle runs (< 0.005%).
+    - Annotates active runs overlapping concurrent external bursts from `bursts_win`.
+    - Guarantees retention of recent resets and external events alongside recent all-events.
+    """
+    clean_list = list(clean_win or [])
+    events = []
+    open_run = None
+    seq_counter = 0
+
+    def _next_seq():
+        nonlocal seq_counter
+        seq_counter += 1
+        return seq_counter
+
+    def _iso19(s):
+        return (s or "")[:19].replace("T", " ")
+
+    def _flush_open_run():
+        nonlocal open_run
+        if open_run is None:
+            return
+        k = open_run["kind"]
+        if k == "idle":
+            keep = (open_run["dgw"] >= 0.005 or open_run["dcw"] >= 0.005)
+        else:
+            keep = (open_run["dgw"] >= 0.0005 or open_run["dcw"] >= 0.0005)
+        if keep:
+            events.append(open_run)
+        open_run = None
+
+    for idx, c in enumerate(clean_list):
+        prev_c = clean_list[idx - 1] if idx > 0 else None
+        r = c.get("orig_row") or {}
+        ts = float(c.get("ts") or 0.0)
+        iso = _iso19(r.get("iso") or c.get("iso"))
+
+        win_rst = c.get("window_resets") or {}
+        inp_rst = c.get("in_place_resets") or {}
+        reset_pools = [pk for pk in ("gw", "g5", "cw", "c5") if win_rst.get(pk)]
+        in_place_pools = [pk for pk in reset_pools if inp_rst.get(pk)]
+        is_rst = bool(reset_pools)
+
+        off_gw = agy_monitor.is_offline_gap_tick(c, pool_key="gw")
+        off_cw = agy_monitor.is_offline_gap_tick(c, pool_key="cw")
+
+        has_tok_split = ("dgw_active" in c and "dgw_idle_on" in c and "dgw_offline" in c)
+        if has_tok_split:
+            dgw_active = max(0.0, float(c.get("dgw_active") or 0.0))
+            dgw_idle_on = max(0.0, float(c.get("dgw_idle_on") or 0.0))
+            dgw_offline = max(0.0, float(c.get("dgw_offline") or 0.0))
+        else:
+            dgw_val = max(0.0, float(c.get("dgw") or 0.0))
+            if off_gw:
+                dgw_offline, dgw_idle_on, dgw_active = dgw_val, 0.0, 0.0
+            elif bool(c.get("idle")):
+                dgw_offline, dgw_idle_on, dgw_active = 0.0, dgw_val, 0.0
+            else:
+                dgw_offline, dgw_idle_on, dgw_active = 0.0, 0.0, dgw_val
+
+        dcw_val = max(0.0, float(c.get("dcw") or 0.0))
+        dcw_offline = dcw_val if off_cw else 0.0
+        dcw_online = 0.0 if off_cw else dcw_val
+
+        has_off_gw = off_gw and dgw_offline >= 0.005
+        has_off_cw = off_cw and dcw_offline >= 0.005
+        is_off_event = has_off_gw or has_off_cw
+
+        # Any reset or offline gap breaks open active/idle runs
+        if is_rst or off_gw or off_cw:
+            _flush_open_run()
+
+        # 1) Reset event (never swallowed by offline_gap)
+        if is_rst:
+            prev_gw = round(float(prev_c["gw"]), 4) if prev_c is not None else None
+            prev_cw = round(float(prev_c["cw"]), 4) if prev_c is not None else None
+            events.append(
+                {
+                    "_startTs": ts,
+                    "_endTs": ts,
+                    "_seq": _next_seq(),
+                    "_lastRow": r,
+                    "_lastC": c,
+                    "iso": iso,
+                    "startIso": iso,
+                    "endIso": iso,
+                    "durationMin": 0,
+                    "tickCount": 1,
+                    "g5": float(c.get("g5") or 0.0),
+                    "dg5": 0.0,
+                    "gw": float(c.get("gw") or 0.0),
+                    "dgw": 0.0,
+                    "cw": float(c.get("cw") or 0.0),
+                    "dcw": 0.0,
+                    "rawDg5": float(r.get("dg5") or 0.0),
+                    "rawDgw": float(r.get("dgw") or 0.0),
+                    "idleSec": r.get("idleSec"),
+                    "gapSec": c.get("gap_sec"),
+                    "localActive": int(r.get("localActive") or 0),
+                    "tag": agy_monitor.fmt_idle_tag(r),
+                    "kind": "reset",
+                    "resetPools": reset_pools,
+                    "inPlacePools": in_place_pools,
+                    "prevGw": prev_gw,
+                    "prevCw": prev_cw,
+                    "hasConcurrent": False,
+                    "concurrentGwDelta": 0.0,
+                }
+            )
+
+        # 2) Offline external consumption event
+        if is_off_event:
+            pg = c.get("pool_gaps") or {}
+            gaps_cand = []
+            if has_off_gw:
+                gaps_cand.append(float(pg.get("gw") or 0.0))
+            if has_off_cw:
+                gaps_cand.append(float(pg.get("cw") or 0.0))
+            off_gap = (
+                max(gaps_cand)
+                if any(g > 0.0 for g in gaps_cand)
+                else float(c.get("gap_sec") or 0.0)
+            )
+            start_ts = ts - off_gap if off_gap > 0.0 else ts
+            start_iso = (
+                datetime.fromtimestamp(start_ts).strftime("%Y-%m-%d %H:%M:%S")
+                if off_gap > 0.0
+                else iso
+            )
+            dur_min = max(1, int(round(off_gap / 60.0))) if off_gap > 0.0 else 1
+            events.append(
+                {
+                    "_startTs": start_ts,
+                    "_endTs": ts,
+                    "_seq": _next_seq(),
+                    "_lastRow": r,
+                    "_lastC": c,
+                    "iso": iso,
+                    "startIso": start_iso,
+                    "endIso": iso,
+                    "durationMin": dur_min,
+                    "tickCount": 1,
+                    "g5": float(c.get("g5") or 0.0),
+                    "dg5": float(c.get("dg5") or 0.0) if has_off_gw else 0.0,
+                    "gw": float(c.get("gw") or 0.0),
+                    "dgw": dgw_offline if has_off_gw else 0.0,
+                    "cw": float(c.get("cw") or 0.0),
+                    "dcw": dcw_offline if has_off_cw else 0.0,
+                    "rawDg5": float(r.get("dg5") or 0.0),
+                    "rawDgw": float(r.get("dgw") or 0.0),
+                    "idleSec": r.get("idleSec"),
+                    "gapSec": round(off_gap, 1),
+                    "localActive": int(r.get("localActive") or 0),
+                    "tag": agy_monitor.fmt_idle_tag(r),
+                    "kind": "offline",
+                    "resetPools": [],
+                    "inPlacePools": [],
+                    "prevGw": None,
+                    "prevCw": None,
+                    "hasConcurrent": False,
+                    "concurrentGwDelta": 0.0,
+                }
+            )
+
+        # 3) Online consumption (active or idle)
+        run_kind = None
+        add_dgw = 0.0
+        add_dcw = 0.0
+        is_idle_tick = bool(c.get("idle"))
+        if dgw_idle_on >= 0.005 or (dgw_idle_on > 1e-4 and dgw_active <= 1e-4):
+            run_kind = "idle"
+            add_dgw = dgw_idle_on
+            add_dcw = dcw_online if is_idle_tick else 0.0
+        elif dgw_active > 1e-4:
+            run_kind = "active"
+            add_dgw = dgw_active
+            add_dcw = dcw_online
+        elif dcw_online > 1e-4:
+            run_kind = "idle" if is_idle_tick else "active"
+            add_dgw = 0.0
+            add_dcw = dcw_online
+
+        if run_kind is None:
+            continue
+
+        merge_limit = 1200.0 if run_kind == "idle" else 900.0
+        if (
+            open_run is not None
+            and open_run["kind"] == run_kind
+            and (ts - open_run["_endTs"]) <= merge_limit
+        ):
+            open_run["_endTs"] = ts
+            open_run["_lastRow"] = r
+            open_run["_lastC"] = c
+            open_run["iso"] = iso
+            open_run["endIso"] = iso
+            open_run["tickCount"] += 1
+            open_run["g5"] = float(c.get("g5") or 0.0)
+            open_run["gw"] = float(c.get("gw") or 0.0)
+            open_run["cw"] = float(c.get("cw") or 0.0)
+            open_run["dg5"] += float(c.get("dg5") or 0.0)
+            open_run["dgw"] += add_dgw
+            open_run["dcw"] += add_dcw
+            open_run["rawDg5"] += float(r.get("dg5") or 0.0)
+            open_run["rawDgw"] += float(r.get("dgw") or 0.0)
+            open_run["idleSec"] = r.get("idleSec")
+            open_run["gapSec"] = c.get("gap_sec")
+            open_run["localActive"] = max(open_run["localActive"], int(r.get("localActive") or 0))
+            open_run["tag"] = agy_monitor.fmt_idle_tag(r)
+        else:
+            _flush_open_run()
+            open_run = {
+                "_startTs": ts,
+                "_endTs": ts,
+                "_seq": _next_seq(),
+                "_lastRow": r,
+                "_lastC": c,
+                "iso": iso,
+                "startIso": iso,
+                "endIso": iso,
+                "durationMin": 1,
+                "tickCount": 1,
+                "g5": float(c.get("g5") or 0.0),
+                "dg5": float(c.get("dg5") or 0.0),
+                "gw": float(c.get("gw") or 0.0),
+                "dgw": add_dgw,
+                "cw": float(c.get("cw") or 0.0),
+                "dcw": add_dcw,
+                "rawDg5": float(r.get("dg5") or 0.0),
+                "rawDgw": float(r.get("dgw") or 0.0),
+                "idleSec": r.get("idleSec"),
+                "gapSec": c.get("gap_sec"),
+                "localActive": int(r.get("localActive") or 0),
+                "tag": agy_monitor.fmt_idle_tag(r),
+                "kind": run_kind,
+                "resetPools": [],
+                "inPlacePools": [],
+                "prevGw": None,
+                "prevCw": None,
+                "hasConcurrent": False,
+                "concurrentGwDelta": 0.0,
+            }
+
+    _flush_open_run()
+
+    # 4) Annotate overlapping active runs with concurrent external bursts from `bursts_win`
+    added_fallback_conc = False
+    for b in bursts_win or []:
+        if not b.get("hasConcurrent"):
+            continue
+        b_conc = float(b.get("concurrentGwDelta") or 0.0)
+        if b_conc < 0.005:
+            continue
+        s_dt = parse_local_naive(b.get("startIso") or "")
+        e_dt = parse_local_naive(b.get("endIso") or "")
+        if s_dt is None or e_dt is None:
+            continue
+        b_start = s_dt.timestamp()
+        b_end = e_dt.timestamp()
+        overlapping = [
+            ev for ev in events
+            if ev["kind"] == "active"
+            and ev["_endTs"] >= (b_start - 1.5)
+            and ev["_startTs"] <= (b_end + 1.5)
+        ]
+        if overlapping:
+            tot_dgw = sum(max(0.0, float(ev["dgw"])) for ev in overlapping)
+            if tot_dgw > 1e-6:
+                for ev in overlapping:
+                    share = b_conc * (float(ev["dgw"]) / tot_dgw) if len(overlapping) > 1 else b_conc
+                    new_conc = min(float(ev["dgw"]), float(ev.get("concurrentGwDelta") or 0.0) + share)
+                    ev["concurrentGwDelta"] = new_conc
+        else:
+            # Fallback if concurrent burst did not overlap any emitted active run
+            ref_c = None
+            for c_item in clean_list:
+                if float(c_item.get("ts") or 0.0) <= b_end + 1.5:
+                    ref_c = c_item
+                else:
+                    break
+            if ref_c is None and clean_list:
+                ref_c = clean_list[0]
+            ref_r = (ref_c or {}).get("orig_row") or {}
+            end_iso = _iso19(b.get("endIso") or "")
+            start_iso = _iso19(b.get("startIso") or end_iso)
+            events.append(
+                {
+                    "_startTs": b_start,
+                    "_endTs": b_end,
+                    "_seq": _next_seq(),
+                    "_lastRow": ref_r,
+                    "_lastC": ref_c,
+                    "iso": end_iso,
+                    "startIso": start_iso,
+                    "endIso": end_iso,
+                    "durationMin": max(1, int(b.get("durationMin") or 1)),
+                    "tickCount": max(1, int(b.get("tickCount") or 1)),
+                    "g5": float((ref_c or {}).get("g5") or 0.0),
+                    "dg5": float(b.get("g5Delta") or 0.0),
+                    "gw": float((ref_c or {}).get("gw") or 0.0),
+                    "dgw": b_conc,
+                    "cw": float((ref_c or {}).get("cw") or 0.0),
+                    "dcw": float(b.get("cwDelta") or 0.0),
+                    "rawDg5": 0.0,
+                    "rawDgw": 0.0,
+                    "idleSec": ref_r.get("idleSec"),
+                    "gapSec": (ref_c or {}).get("gap_sec"),
+                    "localActive": int(ref_r.get("localActive") or 0),
+                    "tag": agy_monitor.fmt_idle_tag(ref_r),
+                    "kind": "concurrent",
+                    "resetPools": [],
+                    "inPlacePools": [],
+                    "prevGw": None,
+                    "prevCw": None,
+                    "hasConcurrent": True,
+                    "concurrentGwDelta": b_conc,
+                }
+            )
+            added_fallback_conc = True
+
+    if added_fallback_conc:
+        events.sort(key=lambda e: (e["_endTs"], e["_seq"]))
+
+    # Finalize durations, rounding, concurrent flags, and human tags
+    for ev in events:
+        if ev["kind"] in ("active", "idle"):
+            span_s = max(0.0, float(ev["_endTs"]) - float(ev["_startTs"]))
+            ev["durationMin"] = max(1, int(round(span_s / 60.0))) if span_s >= 30.0 else 1
+        conc_v = round(float(ev.get("concurrentGwDelta") or 0.0), 4)
+        if conc_v >= 0.005:
+            ev["hasConcurrent"] = True
+            ev["concurrentGwDelta"] = conc_v
+        else:
+            ev["hasConcurrent"] = False
+            ev["concurrentGwDelta"] = 0.0
+        ev["g5"] = round(float(ev["g5"]), 4)
+        ev["dg5"] = round(float(ev["dg5"]), 4)
+        ev["gw"] = round(float(ev["gw"]), 4)
+        ev["dgw"] = round(float(ev["dgw"]), 4)
+        ev["cw"] = round(float(ev["cw"]), 4)
+        ev["dcw"] = round(float(ev["dcw"]), 4)
+        ev["rawDg5"] = round(float(ev["rawDg5"]), 4)
+        ev["rawDgw"] = round(float(ev["rawDgw"]), 4)
+        ev["tagHuman"] = _fmt_human_change_tag(
+            ev["_lastRow"],
+            ev["_lastC"],
+            ev["kind"],
+            reset_pools=ev["resetPools"],
+            in_place_pools=ev["inPlacePools"],
+            duration_min=ev["durationMin"],
+            conc_gw=ev["concurrentGwDelta"],
+            gap_sec=ev.get("gapSec"),
+        )
+
+    # 5) Per-category guaranteed retention (no starvation of External or Resets!)
+    n_ev = len(events)
+    all_cap = 160 if (window in ("30d", "all") or mon_span_days > 7.5) else 120
+    keep_idx = set(range(max(0, n_ev - all_cap), n_ev))
+    rst_indices = [i for i, e in enumerate(events) if e["kind"] == "reset"]
+    keep_idx.update(rst_indices[-80:])
+    ext_indices = [
+        i for i, e in enumerate(events)
+        if e["kind"] in ("idle", "offline", "concurrent") or e.get("hasConcurrent")
+    ]
+    keep_idx.update(ext_indices[-80:])
+
+    out = []
+    for i in sorted(keep_idx, reverse=True):
+        ev = events[i]
+        out.append({k: v for k, v in ev.items() if not k.startswith("_")})
+    return out
 
 
 def _order_pool_keys(keys):
@@ -1190,6 +1610,8 @@ def _sanitize_live_snap_against_clean(live_snap, clean_rows):
     if live_aid and clean_aid and live_aid != clean_aid:
         return live_snap
     clean_resets = latest_c.get("resets") or {}
+    latest_ts = float(latest_c.get("ts") or 0.0)
+    is_latest_fresh = latest_ts > 0.0 and (time.time() - latest_ts) <= 180.0
     raw_pools = live_snap.get("pools") or {}
     new_pools = dict(raw_pools)
     changed = False
@@ -1213,6 +1635,24 @@ def _sanitize_live_snap_against_clean(live_snap, clean_rows):
             is_stale = True
         elif (not clean_res_s) and clean_v < 1.0 and live_ep is not None and live_v is not None and live_v > 3.0:
             is_stale = True
+        elif (
+            is_latest_fresh
+            and isinstance(win_conf, dict)
+            and win_conf.get(pk) is True
+            and live_ep is not None
+            and clean_ep is not None
+            and abs(live_ep - clean_ep) <= 120.0
+            and live_v is not None
+        ):
+            rst_idx = None
+            for back_i in range(len(clean_rows) - 1, 0, -1):
+                if (clean_rows[back_i].get("window_resets") or {}).get(pk):
+                    rst_idx = back_i
+                    break
+            if rst_idx is not None and (clean_rows[rst_idx].get("in_place_resets") or {}).get(pk):
+                pre_v = float(clean_rows[rst_idx - 1].get(pk) or 0.0)
+                if pre_v > 0.0 and live_v >= max(clean_v + 15.0, pre_v - 5.0):
+                    is_stale = True
 
         if is_stale:
             upd = dict(lp)
@@ -1918,52 +2358,7 @@ def build_dashboard_payload(
     }
 
     clean_win = win_summary.get("clean_rows") or []
-    chg_candidates = []
-    for c in clean_win:
-        is_win_rst = any((c.get("window_resets") or {}).values())
-        has_visible_delta = (
-            c["dgw"] >= 0.0005
-            or c["dcw"] >= 0.0005
-            or c["dg5"] >= 0.005
-        )
-        if is_win_rst or has_visible_delta:
-            chg_candidates.append((c["orig_row"], c, is_win_rst))
-
     mon_span_days = max(0.0, (win_end_ts - cutoff_ts) / 86400.0)
-    chg_cap = 100 if (window in ("30d", "all") or mon_span_days > 7.5) else 50
-    recent_changes = []
-    for r, c_item, is_win_rst in reversed(chg_candidates[-chg_cap:]):
-        is_off = bool(c_item["offline_gap"])
-        is_rst = bool(is_win_rst)
-        is_idle = bool(c_item["idle"])
-        if is_off:
-            kind = "offline"
-        elif is_rst:
-            kind = "reset"
-        elif is_idle:
-            kind = "idle"
-        else:
-            kind = "active"
-
-        recent_changes.append(
-            {
-                "iso": (r.get("iso") or "")[:19].replace("T", " "),
-                "g5": round(c_item["g5"], 4),
-                "dg5": round(c_item["dg5"], 4),
-                "gw": round(c_item["gw"], 4),
-                "dgw": round(c_item["dgw"], 4),
-                "cw": round(c_item["cw"], 4),
-                "dcw": round(c_item["dcw"], 4),
-                "rawDg5": round(float(r.get("dg5") or 0.0), 4),
-                "rawDgw": round(float(r.get("dgw") or 0.0), 4),
-                "idleSec": r.get("idleSec"),
-                "gapSec": c_item.get("gap_sec"),
-                "localActive": int(r.get("localActive") or 0),
-                "tag": agy_monitor.fmt_idle_tag(r),
-                "tagHuman": _fmt_human_change_tag(r, c_item, kind),
-                "kind": kind,
-            }
-        )
 
     ui_version = _get_ui_version()
 
@@ -2007,6 +2402,8 @@ def build_dashboard_payload(
             rate_preset=rate_preset,
             rate_schedules=rate_schedules,
         )
+
+    recent_changes = _build_recent_changes(clean_win, bursts_win, window, mon_span_days)
 
     payload = {
         "ok": True,

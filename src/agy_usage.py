@@ -3722,17 +3722,29 @@ def detect_quota_week_start(
     if clean_rows:
         last_win_reset_idx = -1
         last_win_reset_dt = None
+        last_win_is_inplace = False
         for i, c in enumerate(clean_rows):
             if (c.get("window_resets") or {}).get(mon_key):
                 last_win_reset_idx = i
                 last_win_reset_dt = parse_local_naive(c.get("iso"))
+                last_win_is_inplace = bool((c.get("in_place_resets") or {}).get(mon_key))
 
         search_slice = clean_rows[last_win_reset_idx:] if last_win_reset_idx >= 0 else clean_rows
+        sched_start_dt = None
         for c in reversed(search_slice):
             res_s = (c.get("resets") or {}).get(mon_key)
             reset_dt = parse_local_naive(res_s)
             if reset_dt is not None:
-                return reset_dt - timedelta(days=7)
+                sched_start_dt = reset_dt - timedelta(days=7)
+                break
+
+        if last_win_is_inplace and last_win_reset_dt is not None:
+            if sched_start_dt is not None:
+                return max(sched_start_dt, last_win_reset_dt)
+            return last_win_reset_dt
+
+        if sched_start_dt is not None:
+            return sched_start_dt
 
         if last_win_reset_dt is not None:
             return last_win_reset_dt
@@ -3909,6 +3921,7 @@ def apply_local_token_correction(
         nc = dict(c)
         nc["pool_gaps"] = dict(c.get("pool_gaps") or {})
         nc["window_resets"] = dict(c.get("window_resets") or {})
+        nc["in_place_resets"] = dict(c.get("in_place_resets") or {})
         nc["reset_flags"] = dict(c.get("reset_flags") or {})
         dgw = float(nc.get("dgw") or 0.0)
         _assign_dgw_split(nc, dgw)
@@ -3980,6 +3993,151 @@ def apply_local_token_correction(
             (k for k in range(len(seg) - 1) if (invs[k] - inv_base) <= 0.05),
             default=0,
         )
+        def _build_effective_preres_profile(p_idx):
+            """
+            Build per-tick effective pre-reservation strip profile over `seg[p_idx:]`.
+            Preserves active (`idle=False`) multi-layer pre-reservations and brief unburned
+            idle spikes, while recognizing contiguous pure-idle runs where `g5` stepped
+            consumption burned down opened `+1%` `gw` blocks so external spend is preserved.
+            """
+            n_seg = len(seg)
+            stepped_idle_runs = []  # (run_a, run_b, open_run, end_excess)
+            m = p_idx
+            while m < n_seg:
+                cm = seg[m]
+                is_pure_idle = (
+                    bool(cm.get("idle"))
+                    and int(cm.get("localActive") or 0) == 0
+                    and not agy_monitor.is_offline_gap_tick(cm, pool_key="gw")
+                    and not cm["window_resets"].get("g5")
+                )
+                if not is_pure_idle:
+                    m += 1
+                    continue
+                run_a = m
+                while m + 1 < n_seg:
+                    cn = seg[m + 1]
+                    if (
+                        bool(cn.get("idle"))
+                        and int(cn.get("localActive") or 0) == 0
+                        and not agy_monitor.is_offline_gap_tick(cn, pool_key="gw")
+                        and not cn["window_resets"].get("g5")
+                    ):
+                        m += 1
+                    else:
+                        break
+                run_b = m
+                open_run = sum(
+                    float(seg[j].get("unmatched_preres_open_gw") or 0.0)
+                    for j in range(run_a, run_b + 1)
+                )
+                ref_run = sum(
+                    float(seg[j].get("unmatched_preres_refund_gw") or 0.0)
+                    for j in range(run_a, run_b + 1)
+                )
+                net_open_run = max(0.0, open_run - ref_run)
+                if net_open_run > 0.05:
+                    dg5_run = float(seg[run_b]["raw_g5"]) - float(seg[run_a - 1]["raw_g5"])
+                    dgw_run = float(seg[run_b]["raw_gw"]) - float(seg[run_a - 1]["raw_gw"])
+                    dinv_run = invs[run_b] - invs[run_a - 1]
+                    burn_dinv_run = sum(
+                        -(invs[j] - invs[j - 1])
+                        for j in range(run_a, run_b + 1)
+                        if (invs[j] - invs[j - 1]) < -0.05
+                        and (float(seg[j]["raw_g5"]) - float(seg[j - 1]["raw_g5"])) > 0.20
+                        and (float(seg[j]["raw_gw"]) - float(seg[j - 1]["raw_gw"])) >= -0.005
+                    )
+                    local_run = local_weekly_in_range(
+                        ledger_rows,
+                        weekly_rates,
+                        float(seg[run_a - 1]["ts"]),
+                        float(seg[run_b]["ts"]),
+                        pool="gemini",
+                        rate_preset=rate_preset,
+                        rate_schedules=rate_schedules,
+                    )
+                    if (
+                        local_run <= 0.005
+                        and dgw_run > 0.05
+                        and dg5_run > net_open_run + 0.50
+                        and (burn_dinv_run >= 0.15 or dinv_run < net_open_run * pre_unit - 0.15)
+                    ):
+                        clamped_b = max(0.0, float(seg[run_b]["raw_gw"]) - float(seg[run_b]["gw"]))
+                        end_excess = max(0.0, min(net_open_run, dinv_run) - clamped_b)
+                        stepped_idle_runs.append((run_a, run_b, open_run, end_excess))
+                m += 1
+
+            raw_open_sum = sum(
+                float(c.get("unmatched_preres_open_gw") or 0.0)
+                for c in seg[p_idx:]
+            )
+            raw_ref_sum = sum(
+                float(c.get("unmatched_preres_refund_gw") or 0.0)
+                for c in seg[p_idx:]
+            )
+            if not stepped_idle_runs:
+                return {
+                    "has_idle_stepped": False,
+                    "open_sum": raw_open_sum,
+                    "ref_sum": raw_ref_sum,
+                    "net_open_pre_w": max(0.0, raw_open_sum - raw_ref_sum),
+                    "eff_open_sum": raw_open_sum,
+                    "strip_by_k": None,
+                    "in_stepped_run": None,
+                }
+
+            run_by_start = {a: (a, b, open_r, end_ex) for (a, b, open_r, end_ex) in stepped_idle_runs}
+            in_stepped_run = set()
+            strip_by_k = {}
+            cum_idle = 0.0
+            cum_active = 0.0
+            eff_open_sum = 0.0
+            k = p_idx
+            while k < n_seg:
+                if k in run_by_start:
+                    run_a, run_b, open_r, end_ex = run_by_start[k]
+                    base_idle = cum_idle
+                    eff_open_sum += end_ex
+                    for j in range(run_a, run_b + 1):
+                        in_stepped_run.add(j)
+                        raw_ex_j = max(0.0, min(open_r, invs[j] - invs[run_a - 1]))
+                        clamped_j = max(0.0, float(seg[j]["raw_gw"]) - float(seg[j]["gw"]))
+                        eff_ex_j = max(0.0, raw_ex_j - clamped_j)
+                        strip_by_k[j] = base_idle + eff_ex_j + cum_active
+                    cum_idle = base_idle + end_ex
+                    k = run_b + 1
+                    continue
+                open_k = float(seg[k].get("unmatched_preres_open_gw") or 0.0)
+                ref_k = float(seg[k].get("unmatched_preres_refund_gw") or 0.0)
+                if open_k > 0.0:
+                    cum_active += open_k
+                    eff_open_sum += open_k
+                if ref_k > 0.0:
+                    if cum_idle > 0.0:
+                        ex_k = invs[k] - inv_base
+                        if cum_active > 0.0 and ex_k >= (cum_active * pre_unit - 0.05):
+                            cum_idle = min(cum_idle, max(0.0, ex_k - cum_active * pre_unit))
+                        else:
+                            used_idle = min(cum_idle, ref_k)
+                            cum_idle = max(0.0, cum_idle - used_idle)
+                            rem_ref = max(0.0, ref_k - used_idle)
+                            if rem_ref > 0.0:
+                                cum_active = max(0.0, cum_active - rem_ref)
+                    else:
+                        cum_active = max(0.0, cum_active - ref_k)
+                strip_by_k[k] = cum_idle + cum_active
+                k += 1
+
+            return {
+                "has_idle_stepped": True,
+                "open_sum": raw_open_sum,
+                "ref_sum": raw_ref_sum,
+                "net_open_pre_w": max(0.0, cum_idle + cum_active),
+                "eff_open_sum": eff_open_sum,
+                "strip_by_k": strip_by_k,
+                "in_stepped_run": in_stepped_run,
+            }
+
         if ex_tail >= 0.45:
             p_start_inv = None
             for k in range(1, len(seg)):
@@ -3993,21 +4151,17 @@ def apply_local_token_correction(
             cands_p = [k for k in (p_start_inv, p_start_open) if k is not None]
             p_start = min(cands_p) if cands_p else None
             if p_start is not None:
-                open_sum = sum(
-                    float(c.get("unmatched_preres_open_gw") or 0.0)
-                    for c in seg[p_start:]
-                )
-                ref_sum = sum(
-                    float(c.get("unmatched_preres_refund_gw") or 0.0)
-                    for c in seg[p_start:]
-                )
-                net_open_pre_w = max(0.0, open_sum - ref_sum)
+                prof = _build_effective_preres_profile(p_start)
+                open_sum = prof["open_sum"]
+                net_open_pre_w = prof["net_open_pre_w"]
                 if abs((ex_tail / ratio) - round(ex_tail / ratio)) <= 0.14:
                     ex_max = max(invs[p_start:]) - inv_base
                     q_cap = max(1, int(round(ex_tail + 0.50)))
                     q_legacy = float(max(1, min(q_cap, int(round(ex_max / pre_unit)))))
                 else:
                     q_legacy = 0.0
+                if prof["has_idle_stepped"] and q_legacy > 0.0:
+                    q_legacy = min(q_legacy, prof["eff_open_sum"])
                 pre_strip = (
                     max(q_legacy, net_open_pre_w)
                     if (q_legacy > 0.0 or net_open_pre_w > 0.45)
@@ -4044,7 +4198,16 @@ def apply_local_token_correction(
                     cum_open = 0.0
                     cum_ref = 0.0
                     for k in range(p_start, len(seg)):
-                        if open_sum > 0.05:
+                        if prof["has_idle_stepped"]:
+                            raw_strip_k = prof["strip_by_k"].get(k, pre_strip)
+                            strip_k = (
+                                raw_strip_k
+                                if k in prof["in_stepped_run"]
+                                else min(pre_strip, max(0.0, raw_strip_k))
+                            )
+                            if k == len(seg) - 1 and strip_k == 0.0:
+                                strip_k = pre_strip
+                        elif open_sum > 0.05:
                             cum_open += float(seg[k].get("unmatched_preres_open_gw") or 0.0)
                             cum_ref += float(seg[k].get("unmatched_preres_refund_gw") or 0.0)
                             strip_k = min(pre_strip, max(0.0, cum_open - cum_ref))
@@ -4069,15 +4232,9 @@ def apply_local_token_correction(
                     p_start = k
                     break
             if p_start is not None:
-                open_sum = sum(
-                    float(c.get("unmatched_preres_open_gw") or 0.0)
-                    for c in seg[p_start:]
-                )
-                ref_sum = sum(
-                    float(c.get("unmatched_preres_refund_gw") or 0.0)
-                    for c in seg[p_start:]
-                )
-                net_open_pre_w = max(0.0, open_sum - ref_sum)
+                prof = _build_effective_preres_profile(p_start)
+                open_sum = prof["open_sum"]
+                net_open_pre_w = prof["net_open_pre_w"]
                 gw_before = float(seg[p_start - 1]["gw"])
                 t_pre = float(seg[p_start - 1]["ts"])
                 local_since = _local_gemini_weekly_after(t_pre)
@@ -4086,7 +4243,11 @@ def apply_local_token_correction(
                     and (int(seg[-1].get("localActive") or 0) == 0 or local_since > 0.01)
                     and float(seg[-1]["gw"]) > gw_before + local_since + 0.05
                 ):
-                    max_pre = max(min(0.95, ex_tail / pre_unit), net_open_pre_w)
+                    max_pre = (
+                        net_open_pre_w
+                        if prof["has_idle_stepped"]
+                        else max(min(0.95, ex_tail / pre_unit), net_open_pre_w)
+                    )
                     stripped_tail = max(gw_before, float(seg[-1]["gw"]) - max_pre)
                     tail_corrected = min(
                         float(seg[-1]["gw"]),
@@ -4097,7 +4258,20 @@ def apply_local_token_correction(
                         cum_open = 0.0
                         cum_ref = 0.0
                         for k in range(p_start, len(seg)):
-                            if open_sum > 0.05:
+                            if prof["has_idle_stepped"]:
+                                raw_strip_k = prof["strip_by_k"].get(k, max_pre)
+                                strip_k = (
+                                    raw_strip_k
+                                    if k in prof["in_stepped_run"]
+                                    else min(max_pre, max(0.0, raw_strip_k))
+                                )
+                                if k == len(seg) - 1 and strip_k == 0.0:
+                                    strip_k = max_pre
+                                target_k = min(
+                                    tail_corrected,
+                                    max(gw_before, float(seg[k]["gw"]) - strip_k),
+                                )
+                            elif open_sum > 0.05:
                                 cum_open += float(seg[k].get("unmatched_preres_open_gw") or 0.0)
                                 cum_ref += float(seg[k].get("unmatched_preres_refund_gw") or 0.0)
                                 strip_k = min(max_pre, max(0.0, cum_open - cum_ref))

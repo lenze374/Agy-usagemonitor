@@ -637,6 +637,382 @@ console.log(JSON.stringify(results));
         self.assertEqual(r["parsed"]["ticks"][0]["text"], r["expectedFirstTick"])
         self.assertEqual(r["parsed"]["ticks"][-1]["text"], r["expectedLastTick"])
 
+    def test_pool_card_pending_prereservation_hint_i18n(self):
+        if not NODE_BIN:
+            self.skipTest("node binary not available")
+        script = _extract_inline_script()
+        cases = [
+            {"name": "zh_pending", "lang": "zh-CN", "pending": 1.4362},
+            {"name": "en_pending", "lang": "en", "pending": 1.4362},
+            {"name": "zh_boundary", "lang": "zh-CN", "pending": 0.05},
+            {"name": "en_boundary", "lang": "en", "pending": 0.05},
+            {"name": "zh_zero", "lang": "zh-CN", "pending": 0.0},
+            {"name": "en_below", "lang": "en", "pending": 0.04},
+        ]
+        harness = r"""
+const vm = require('vm');
+const elMap = new Map();
+function makeEl(id = '', tag = 'div') {
+  const s = new Set();
+  return {
+    id, tagName: tag.toUpperCase(), textContent: '', innerHTML: '', value: '',
+    checked: false, hidden: false, clientWidth: 440, offsetWidth: 160,
+    dataset: {}, style: {}, className: '', children: [],
+    classList: {
+      add: (...cs) => cs.forEach(c => s.add(c)),
+      remove: (...cs) => cs.forEach(c => s.delete(c)),
+      toggle: (c, f) => { if (f === undefined) { if (s.has(c)) { s.delete(c); return false; } s.add(c); return true; } if (f) s.add(c); else s.delete(c); return Boolean(f); },
+      contains: c => s.has(c),
+    },
+    addEventListener() {}, setAttribute() {}, getAttribute() { return ''; },
+    appendChild(c) { this.children.push(c); return c; },
+    querySelectorAll() { return []; }, querySelector() { return null; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 440, height: 215 }; },
+    getContext() { return { fillStyle: '', fillRect() {}, getImageData: () => ({ data: [0,0,0,255] }) }; },
+    closest() { return null; },
+  };
+}
+const getEl = id => { if (!elMap.has(id)) elMap.set(id, makeEl(id)); return elMap.get(id); };
+const doc = {
+  hidden: false, documentElement: makeEl('html', 'html'), body: makeEl('body', 'body'),
+  addEventListener() {}, getElementById: getEl,
+  createElement: t => makeEl('', t), createElementNS: (_ns, t) => makeEl('', t),
+  querySelectorAll: () => [], querySelector: () => null,
+};
+const ls = new Map();
+const sandbox = {
+  console, document: doc,
+  window: { location: { origin: 'http://127.0.0.1:0', search: '' }, addEventListener() {}, getComputedStyle: () => ({ getPropertyValue: () => '' }), matchMedia: () => ({ matches: false, addEventListener() {} }) },
+  getComputedStyle: () => ({ getPropertyValue: () => '' }),
+  navigator: { language: 'zh-CN' },
+  localStorage: { getItem: k => (ls.has(k) ? ls.get(k) : null), setItem: (k, v) => ls.set(k, String(v)) },
+  fetch: async () => ({ ok: true, json: async () => ({}) }),
+  setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+  ResizeObserver: undefined, MutationObserver: undefined,
+  URL, URLSearchParams, JSON, Intl, Date, Math, Number, String, Boolean, Array, Object, Map, Set,
+  Infinity, NaN, isFinite, isNaN, parseFloat, parseInt,
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(__SCRIPT__, sandbox, { filename: 'dashboard_ui_inline.js' });
+
+const out = {};
+for (const c of __CASES__) {
+  sandbox.__c = c;
+  const payload = {
+    hookEnabled: true,
+    partial: false,
+    live: {
+      source: 'ls_rpc', ms: 12, billingMode: 'subscription',
+      poolOrder: ['gemini_weekly'],
+      pools: {
+        gemini_weekly: {
+          bucketId: 'gemini-weekly', label: 'Gemini Weekly', cadence: 'weekly',
+          used: 4.284, remaining: 95.716, resetShort: '01-01 07:34', disabled: false,
+        },
+      },
+    },
+    reconciliation: {
+      week: {
+        geminiSince: '2026-12-25 07:34',
+        coveragePartial: false,
+        hasFallbackEst: false,
+        gemini: {
+          poolTotal: 2.8482, localEst: 1.2837, monActive: 1.2837, monIdleOnline: 1.5645,
+          monOffline: 0.0, externalConcurrent: 0.0, externalTotal: 1.5645,
+          tokenCorrectedGw: 0.0, pendingPreReservation: c.pending,
+        },
+        claude_gpt: { poolTotal: 0.0, localEst: 0.0, monOffline: 0.0, externalTotal: 0.0 },
+      },
+      today: { gemini: { poolTotal: 2.8482, externalTotal: 1.5645 } },
+    },
+    liveOverlay: {},
+    monitor: { externalBursts24h: [], externalBursts7d: [] },
+    periods: {
+      today: { turns: 1, steps: 2, inTok: 1000, crTok: 0, outTok: 100, localEst: 1.2837, span: 2.8482, hasFallbackEst: false },
+      week: { turns: 1, steps: 2, inTok: 1000, crTok: 0, outTok: 100, localEst: 1.2837, span: 2.8482, hasFallbackEst: false },
+    },
+    diagnostics: { geminiRatio: { ratio: 4.0 } },
+  };
+  sandbox.__payload = payload;
+  vm.runInContext('langPref = __c.lang; renderOverview(__payload);', sandbox);
+  out[c.name] = getEl('poolsGrid').innerHTML;
+}
+console.log(JSON.stringify(out));
+"""
+        runner = (
+            harness
+            .replace("__SCRIPT__", json.dumps(script))
+            .replace("__CASES__", json.dumps(cases))
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+            tf.write(runner)
+            tmp_path = tf.name
+        try:
+            proc = subprocess.run([NODE_BIN, tmp_path], capture_output=True, text=True, check=False)
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Node VM pool card test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            res = json.loads(proc.stdout.strip())
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+        self.assertIn("我 -1.3% · 别人 -1.6% · 预扣 ~1.4%", res["zh_pending"])
+        self.assertIn("Mine -1.3% · Ext -1.6% · Hold ~1.4%", res["en_pending"])
+        self.assertIn(" · 预扣 ~0.1%", res["zh_boundary"])
+        self.assertIn(" · Hold ~0.1%", res["en_boundary"])
+        self.assertNotIn("预扣", res["zh_zero"])
+        self.assertNotIn("Hold", res["en_below"])
+
+    def test_render_changes_table_filters_and_i18n(self):
+        if not NODE_BIN:
+            self.skipTest("node binary not available")
+        script = _extract_inline_script()
+        sample_changes = [
+            {
+                "iso": "2026-12-25 10:52:00",
+                "startIso": "2026-12-25 10:10:00",
+                "endIso": "2026-12-25 10:52:00",
+                "durationMin": 42,
+                "tickCount": 30,
+                "gw": 2.7,
+                "dgw": 1.33,
+                "cw": 80.0,
+                "dcw": 0.0,
+                "kind": "active",
+                "resetPools": [],
+                "inPlacePools": [],
+                "prevGw": None,
+                "prevCw": None,
+                "hasConcurrent": False,
+                "concurrentGwDelta": 0.0,
+                "localActive": 1,
+                "idleSec": 5,
+            },
+            {
+                "iso": "2026-12-25 07:34:24",
+                "startIso": "2026-12-25 07:34:24",
+                "endIso": "2026-12-25 07:34:24",
+                "durationMin": 0,
+                "tickCount": 1,
+                "gw": 0.0,
+                "dgw": 0.0,
+                "cw": 80.0,
+                "dcw": 0.0,
+                "kind": "reset",
+                "resetPools": ["gw"],
+                "inPlacePools": ["gw"],
+                "prevGw": 82.8,
+                "prevCw": 80.0,
+                "hasConcurrent": False,
+                "concurrentGwDelta": 0.0,
+            },
+            {
+                "iso": "2026-12-25 01:05:48",
+                "startIso": "2026-12-25 01:05:48",
+                "endIso": "2026-12-25 01:05:48",
+                "durationMin": 0,
+                "tickCount": 1,
+                "gw": 82.8,
+                "dgw": 0.0,
+                "cw": 80.0,
+                "dcw": 0.0,
+                "kind": "reset",
+                "resetPools": ["g5"],
+                "inPlacePools": [],
+                "prevGw": 82.8,
+                "prevCw": 80.0,
+                "hasConcurrent": False,
+                "concurrentGwDelta": 0.0,
+            },
+            {
+                "iso": "2026-12-24 15:03:00",
+                "startIso": "2026-12-24 14:52:00",
+                "endIso": "2026-12-24 15:03:00",
+                "durationMin": 11,
+                "tickCount": 2,
+                "gw": 76.9,
+                "dgw": 2.0,
+                "cw": 80.0,
+                "dcw": 0.0,
+                "kind": "idle",
+                "resetPools": [],
+                "inPlacePools": [],
+                "prevGw": None,
+                "prevCw": None,
+                "hasConcurrent": False,
+                "concurrentGwDelta": 0.0,
+                "idleSec": 660,
+            },
+            {
+                "iso": "2026-12-24 13:45:00",
+                "startIso": "2026-12-24 13:27:00",
+                "endIso": "2026-12-24 13:45:00",
+                "durationMin": 18,
+                "tickCount": 12,
+                "gw": 74.9,
+                "dgw": 2.08,
+                "cw": 80.0,
+                "dcw": 5.5,
+                "kind": "active",
+                "resetPools": [],
+                "inPlacePools": [],
+                "prevGw": None,
+                "prevCw": None,
+                "hasConcurrent": True,
+                "concurrentGwDelta": 1.45,
+                "localActive": 1,
+                "idleSec": 5,
+            },
+            {
+                "iso": "2026-12-22 11:08:45",
+                "startIso": "2026-12-21 10:33:47",
+                "endIso": "2026-12-22 11:08:45",
+                "durationMin": 1475,
+                "tickCount": 1,
+                "gw": 34.7,
+                "dgw": 6.95,
+                "cw": 0.0,
+                "dcw": 0.0,
+                "kind": "offline",
+                "gapSec": 88498,
+                "resetPools": [],
+                "inPlacePools": [],
+                "prevGw": None,
+                "prevCw": None,
+                "hasConcurrent": False,
+                "concurrentGwDelta": 0.0,
+            },
+        ]
+        harness = r"""
+const vm = require('vm');
+const elMap = new Map();
+function makeEl(id = '', tag = 'div') {
+  const s = new Set();
+  return {
+    id, tagName: tag.toUpperCase(), textContent: '', innerHTML: '', value: '',
+    checked: false, hidden: false, clientWidth: 440, offsetWidth: 160,
+    dataset: {}, style: {}, className: '', children: [],
+    classList: {
+      add: (...cs) => cs.forEach(c => s.add(c)),
+      remove: (...cs) => cs.forEach(c => s.delete(c)),
+      toggle: (c, f) => { if (f === undefined) { if (s.has(c)) { s.delete(c); return false; } s.add(c); return true; } if (f) s.add(c); else s.delete(c); return Boolean(f); },
+      contains: c => s.has(c),
+    },
+    addEventListener() {}, setAttribute() {}, getAttribute() { return ''; },
+    appendChild(c) { this.children.push(c); return c; },
+    querySelectorAll() { return []; }, querySelector() { return null; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 440, height: 215 }; },
+    getContext() { return { fillStyle: '', fillRect() {}, getImageData: () => ({ data: [0,0,0,255] }) }; },
+    closest() { return null; },
+  };
+}
+const getEl = id => { if (!elMap.has(id)) elMap.set(id, makeEl(id)); return elMap.get(id); };
+const doc = {
+  hidden: false, documentElement: makeEl('html', 'html'), body: makeEl('body', 'body'),
+  addEventListener() {}, getElementById: getEl,
+  createElement: t => makeEl('', t), createElementNS: (_ns, t) => makeEl('', t),
+  querySelectorAll: () => [], querySelector: () => null,
+};
+const ls = new Map();
+const sandbox = {
+  console, document: doc,
+  window: { location: { origin: 'http://127.0.0.1:0', search: '' }, addEventListener() {}, getComputedStyle: () => ({ getPropertyValue: () => '' }), matchMedia: () => ({ matches: false, addEventListener() {} }) },
+  getComputedStyle: () => ({ getPropertyValue: () => '' }),
+  navigator: { language: 'zh-CN' },
+  localStorage: { getItem: k => (ls.has(k) ? ls.get(k) : null), setItem: (k, v) => ls.set(k, String(v)) },
+  fetch: async () => ({ ok: true, json: async () => ({}) }),
+  setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+  ResizeObserver: undefined, MutationObserver: undefined,
+  URL, URLSearchParams, JSON, Intl, Date, Math, Number, String, Boolean, Array, Object, Map, Set,
+  Infinity, NaN, isFinite, isNaN, parseFloat, parseInt,
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(__SCRIPT__, sandbox, { filename: 'dashboard_ui_inline.js' });
+
+const payload = { monitor: { recentChanges: __CHANGES__ } };
+sandbox.__payload = payload;
+const out = {};
+for (const lang of ['zh-CN', 'en']) {
+  for (const flt of ['all', 'ext', 'reset']) {
+    sandbox.__lang = lang;
+    sandbox.__flt = flt;
+    vm.runInContext('langPref = __lang; chgFilter = __flt; renderChangesTable(__payload);', sandbox);
+    const html = getEl('changesBody').innerHTML;
+    out[`${lang}:${flt}`] = {
+      html,
+      rowCount: (html.match(/<tr>/g) || []).length,
+    };
+  }
+}
+console.log(JSON.stringify(out));
+"""
+        runner = (
+            harness
+            .replace("__SCRIPT__", json.dumps(script))
+            .replace("__CHANGES__", json.dumps(sample_changes))
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+            tf.write(runner)
+            tmp_path = tf.name
+        try:
+            proc = subprocess.run([NODE_BIN, tmp_path], capture_output=True, text=True, check=False)
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Node VM changes table test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            res = json.loads(proc.stdout.strip())
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+        # All filter: all 6 rows rendered
+        self.assertEqual(res["zh-CN:all"]["rowCount"], 6)
+        self.assertEqual(res["en:all"]["rowCount"], 6)
+        self.assertIn("12-25 10:10–10:52", res["zh-CN:all"]["html"])
+        self.assertIn("12-21 10:33–12-22 11:08", res["zh-CN:all"]["html"])
+        self.assertIn("12-25 07:34:24", res["zh-CN:all"]["html"])
+        self.assertIn("17.2% → 100.0%", res["zh-CN:all"]["html"])
+        self.assertIn("Gemini 周重置 (原地)", res["zh-CN:all"]["html"])
+        self.assertIn("Gemini Wk Reset (in-place)", res["en:all"]["html"])
+        self.assertIn("你正在用 · 42m", res["zh-CN:all"]["html"])
+        self.assertIn("Active · 42m", res["en:all"]["html"])
+        self.assertIn("你正在用 · 18m · 含并发 -1.45%", res["zh-CN:all"]["html"])
+        self.assertIn("Active · 18m · +1.45% ext", res["en:all"]["html"])
+        self.assertIn("(-2.08%)", res["zh-CN:all"]["html"])
+        self.assertNotIn("(-0.00%)", res["zh-CN:all"]["html"])
+
+        # External filter: idle + offline + active(hasConcurrent) = 3 rows
+        self.assertEqual(res["zh-CN:ext"]["rowCount"], 3)
+        self.assertEqual(res["en:ext"]["rowCount"], 3)
+        self.assertIn("别人用了 · 11m", res["zh-CN:ext"]["html"])
+        self.assertIn("External · 11m", res["en:ext"]["html"])
+        self.assertIn("离线时(24h35m)", res["zh-CN:ext"]["html"])
+        self.assertIn("Offline (24h35m)", res["en:ext"]["html"])
+        # On active+hasConcurrent row in External filter: shows concurrent delta (-1.45%), NOT total (-2.08%) or local C/G (-5.50%)
+        self.assertIn("(-1.45%)", res["zh-CN:ext"]["html"])
+        self.assertNotIn("(-2.08%)", res["zh-CN:ext"]["html"])
+        self.assertNotIn("(-5.50%)", res["zh-CN:ext"]["html"])
+        self.assertIn('<span class="pill ext">你正在用 · 18m · 含并发 -1.45%</span>', res["zh-CN:ext"]["html"])
+
+        # Reset filter: 2 reset rows only
+        self.assertEqual(res["zh-CN:reset"]["rowCount"], 2)
+        self.assertEqual(res["en:reset"]["rowCount"], 2)
+        self.assertIn("Gemini 周重置 (原地)", res["zh-CN:reset"]["html"])
+        self.assertIn("Gemini 5h 重置", res["zh-CN:reset"]["html"])
+        self.assertIn("Gemini Wk Reset (in-place)", res["en:reset"]["html"])
+        self.assertIn("Gemini 5h Reset", res["en:reset"]["html"])
+        self.assertNotIn("(-0.00%)", res["zh-CN:reset"]["html"])
+
 
 if __name__ == "__main__":
     unittest.main()

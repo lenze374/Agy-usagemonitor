@@ -663,14 +663,14 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertEqual(len(chgs), 1)
         self.assertAlmostEqual(chgs[0]["dgw"], 0.10, places=4)
         self.assertIn("diagnostics", payload)
-        self.assertEqual(payload["diagnostics"]["version"], "0.4.1")
+        self.assertEqual(payload["diagnostics"]["version"], "0.4.2")
 
         # Verify in-memory summary generation writes zero files
         before_files = set(os.listdir(self.data_dir))
         for lang in ("zh-CN", "en"):
             res = self.dashboard_data.perform_action("export_summary", {"lang": lang})
             self.assertTrue(res["ok"])
-            self.assertIn("0.4.1", res["content"])
+            self.assertIn("0.4.2", res["content"])
         self.assertEqual(set(os.listdir(self.data_dir)), before_files)
 
         # Verify bilingual UI markers & zero host CSS regressions
@@ -731,9 +731,9 @@ class AgyUsageMonitorTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(pkg["sha256Path"]))
         with zipfile.ZipFile(pkg["zipPath"], "r") as zf:
             names = set(zf.namelist())
-            self.assertIn("agy-usagemonitor-0.4.1/src/sidecar_daemon.py", names)
-            self.assertIn("agy-usagemonitor-0.4.1/scripts/manage.py", names)
-            self.assertIn("agy-usagemonitor-0.4.1/plugin/plugin.json", names)
+            self.assertIn("agy-usagemonitor-0.4.2/src/sidecar_daemon.py", names)
+            self.assertIn("agy-usagemonitor-0.4.2/scripts/manage.py", names)
+            self.assertIn("agy-usagemonitor-0.4.2/plugin/plugin.json", names)
 
         h = hashlib.sha256()
         with open(pkg["zipPath"], "rb") as f:
@@ -1313,7 +1313,7 @@ class AgyUsageMonitorTests(unittest.TestCase):
             payload = self.dashboard_data.build_dashboard_payload(window="24h", recent_n=10, live=False)
             summary_txt = self.dashboard_data._render_in_memory_summary(lang="en")
 
-        self.assertEqual(payload["diagnostics"]["version"], "0.4.1")
+        self.assertEqual(payload["diagnostics"]["version"], "0.4.2")
         self.assertEqual(payload["cacheFilterVersion"], "9.9.9-test")
         c_row = next(m for m in payload["models"] if m["model"] == "claude-opus-5-5-high")
         self.assertEqual(c_row["pool"], "claude_gpt")
@@ -4088,6 +4088,791 @@ class AgyUsageMonitorTests(unittest.TestCase):
         corr_off, _ = self.agy_usage.apply_local_token_correction(tl_off, [off_turn], rates_both, five_h_to_weekly=0.25)
         bursts_off = self.dashboard_data._build_external_bursts(corr_off, [off_turn], weekly_rates=rates_both, max_bursts=10)
         self.assertEqual(bursts_off, [])
+
+    def test_inplace_weekly_reset_preserves_history_and_reconciles_windows(self):
+        tz8 = timezone(timedelta(hours=8))
+        same_reset_iso = "2026-12-26T22:02:32Z"  # 2026-12-27 06:02:32 +08:00 -> sched start Dec 20 06:02
+        g5_reset_iso = "2026-12-25T05:00:00Z"
+
+        def _mk_row(dt_obj, g5, gw, idle_sec=10.0, active=1, events=None, res_gw=same_reset_iso):
+            ts_v = dt_obj.timestamp()
+            return {
+                "ts": round(ts_v, 3),
+                "iso": dt_obj.isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": idle_sec,
+                "localActive": active,
+                "g5": g5,
+                "gw": gw,
+                "c5": 0.0,
+                "cw": 0.0,
+                "dg5": 0.0,
+                "dgw": 0.0,
+                "dc5": 0.0,
+                "dcw": 0.0,
+                "events": list(events or []),
+                "resets": {"g5": g5_reset_iso, "gw": res_gw, "c5": "", "cw": ""},
+                "accountId": "acct_inplace_1",
+            }
+
+        # Pre-reset history from Dec 24 12:00..Dec 25 07:33 rising 70.0 -> 80.0 (Dec 24) -> 82.7907 (Dec 25),
+        # then sustained in-place reset at Dec 25 07:34:24 with unchanged resets.gw.
+        t_d1 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=tz8)
+        t_d1_end = datetime(2026, 12, 24, 23, 59, 0, tzinfo=tz8)
+        t_pre0 = datetime(2026, 12, 25, 0, 10, 0, tzinfo=tz8)
+        t_pre1 = datetime(2026, 12, 25, 7, 32, 23, tzinfo=tz8)
+        t_pre2 = datetime(2026, 12, 25, 7, 33, 23, tzinfo=tz8)
+        t_rst = datetime(2026, 12, 25, 7, 34, 24, tzinfo=tz8)
+        t_post1 = datetime(2026, 12, 25, 7, 35, 24, tzinfo=tz8)
+        t_post2 = datetime(2026, 12, 25, 8, 10, 0, tzinfo=tz8)
+        t_post3 = datetime(2026, 12, 25, 8, 11, 0, tzinfo=tz8)
+
+        mon_rows = [
+            _mk_row(t_d1, 0.0, 70.0, idle_sec=600.0, active=0),
+            _mk_row(t_d1_end, 0.0, 80.0, idle_sec=600.0, active=0),
+            _mk_row(t_pre0, 0.0, 80.0, idle_sec=600.0, active=0),
+            _mk_row(t_pre1, 0.0, 82.7907, idle_sec=600.0, active=0),
+            _mk_row(t_pre2, 0.0, 82.7907, idle_sec=600.0, active=0),
+            _mk_row(t_rst, 0.0, 0.0, idle_sec=600.0, active=0, events=["rollback:gw(-82.7907%)"]),
+            _mk_row(t_post1, 0.0, 0.0, idle_sec=600.0, active=0),
+            _mk_row(t_post2, 2.0, 0.5, idle_sec=5.0, active=1),
+            _mk_row(t_post3, 2.0, 0.5, idle_sec=65.0, active=0),
+        ]
+
+        tl = self.agy_monitor.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+        self.assertEqual(len(tl), len(mon_rows))
+        # Pre-reset history preserved (not flattened to 0 by Pass 2 smin)
+        self.assertAlmostEqual(tl[0]["gw"], 70.0, places=4)
+        self.assertAlmostEqual(tl[1]["gw"], 80.0, places=4)
+        self.assertAlmostEqual(tl[4]["gw"], 82.7907, places=4)
+        self.assertFalse(tl[4]["window_resets"]["gw"])
+        self.assertFalse(tl[4]["in_place_resets"]["gw"])
+        # Reset tick properly flagged and confirmed
+        self.assertAlmostEqual(tl[5]["gw"], 0.0, places=4)
+        self.assertTrue(tl[5]["window_resets"]["gw"])
+        self.assertTrue(tl[5]["reset_flags"]["gw"])
+        self.assertTrue(tl[5]["in_place_resets"]["gw"])
+        self.assertTrue(tl[5]["window_confirmed"]["gw"])
+        # Post-reset curve clean
+        self.assertAlmostEqual(tl[7]["gw"], 0.5, places=4)
+        self.assertAlmostEqual(tl[7]["dgw"], 0.5, places=4)
+        self.assertFalse(tl[7]["in_place_resets"]["gw"])
+
+        # detect_quota_week_start anchors to in-place reset timestamp (not Dec 20 06:02)
+        wk_start = self.agy_usage.detect_quota_week_start(
+            [], datetime(2026, 12, 18, 8, 0, 0), monitor_rows=mon_rows, pool_key="gemini_weekly", clean_rows=tl
+        )
+        self.assertEqual(wk_start, datetime(2026, 12, 25, 7, 34, 24))
+
+        # Ledger turns: one before reset (Dec 24 12:30, 2.0%), one after reset (Dec 25 08:09..08:10, 0.5%)
+        rates = {"gemini-4-neon-high": 0.5}
+        turn_pre = {
+            "startTs": (t_d1 + timedelta(minutes=25)).timestamp(),
+            "ts": (t_d1 + timedelta(minutes=30)).timestamp(),
+            "startIso": (t_d1 + timedelta(minutes=25)).isoformat(timespec="seconds"),
+            "endIso": (t_d1 + timedelta(minutes=30)).isoformat(timespec="seconds"),
+            "status": "ok",
+            "model": "gemini-4-neon-high",
+            "invocations": 1,
+            "tokens": {"input": 4_000_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+        }
+        turn_post = {
+            "startTs": (t_post2 - timedelta(seconds=30)).timestamp(),
+            "ts": t_post2.timestamp(),
+            "startIso": (t_post2 - timedelta(seconds=30)).isoformat(timespec="seconds"),
+            "endIso": t_post2.isoformat(timespec="seconds"),
+            "status": "ok",
+            "model": "gemini-4-neon-high",
+            "invocations": 1,
+            "tokens": {"input": 1_000_000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+        }
+        ledger = [turn_pre, turn_post]
+
+        # Week reconciliation (since in-place reset): only post-reset 0.5% local / 0.5% pool
+        rec_wk = self.agy_usage.reconcile_shared_pools(
+            ledger, mon_rows, rates, wk_start, five_h_to_weekly=0.25
+        )
+        self.assertEqual(rec_wk["sinceIso"], "2026-12-25 07:34")
+        self.assertAlmostEqual(rec_wk["gemini"]["poolTotal"], 0.5, places=4)
+        self.assertAlmostEqual(rec_wk["gemini"]["localEst"], 0.5, places=4)
+        self.assertAlmostEqual(rec_wk["gemini"]["externalTotal"], 0.0, places=4)
+
+        # Today reconciliation (since Dec 25 00:00): 80.0->82.7907 (+2.7907) + 0.0->0.5 (+0.5) = 3.2907
+        rec_today = self.agy_usage.reconcile_shared_pools(
+            ledger, mon_rows, rates, datetime(2026, 12, 25, 0, 0, 0), five_h_to_weekly=0.25
+        )
+        self.assertAlmostEqual(rec_today["gemini"]["poolTotal"], 3.2907, places=4)
+        self.assertAlmostEqual(rec_today["gemini"]["localEst"], 0.5, places=4)
+
+        # 24h / 7d reconciliation (since Dec 24 08:11): 70.0->82.7907 (+12.7907) + 0.5 = 13.2907
+        rec_24h = self.agy_usage.reconcile_shared_pools(
+            ledger, mon_rows, rates, datetime(2026, 12, 24, 8, 11, 0), five_h_to_weekly=0.25
+        )
+        self.assertAlmostEqual(rec_24h["gemini"]["poolTotal"], 13.2907, places=4)
+        self.assertAlmostEqual(rec_24h["gemini"]["localEst"], 2.5, places=4)
+
+        rec_7d = self.agy_usage.reconcile_shared_pools(
+            ledger, mon_rows, rates, datetime(2026, 12, 18, 8, 11, 0), five_h_to_weekly=0.25
+        )
+        self.assertAlmostEqual(rec_7d["gemini"]["poolTotal"], 13.2907, places=4)
+        self.assertAlmostEqual(rec_7d["gemini"]["localEst"], 2.5, places=4)
+
+    def test_inplace_reset_post_bounce_guard_and_live_snap_sanitization(self):
+        now_ts = time.time()
+        same_reset_iso = datetime.fromtimestamp(now_ts + 2 * 86400.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _row(offset_sec, gw):
+            ts_v = now_ts + offset_sec
+            return {
+                "ts": round(ts_v, 3),
+                "iso": datetime.fromtimestamp(ts_v).astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": 600.0,
+                "localActive": 0,
+                "g5": 0.0,
+                "gw": gw,
+                "c5": 0.0,
+                "cw": 0.0,
+                "events": [],
+                "resets": {"g5": "", "gw": same_reset_iso, "c5": "", "cw": ""},
+                "accountId": "acct_bounce_1",
+            }
+
+        # Pre-reset 82.79 -> in-place reset 0.0 -> stale bounce 82.79 -> back to 0.0
+        # -> grows to 2.0 -> another brief stale bounce 82.79 -> back to 2.0
+        mon_rows = [
+            _row(-600, 75.0),
+            _row(-540, 82.79),
+            _row(-480, 0.0),    # genuine in-place reset
+            _row(-420, 82.79),  # post-reset stale replica bounce (<1.0 baseline)
+            _row(-360, 0.0),
+            _row(-300, 2.0),
+            _row(-240, 2.0),
+            _row(-180, 82.79),  # post-reset stale replica bounce (>=1.0 baseline)
+            _row(-120, 2.0),
+            _row(-60, 2.0),
+        ]
+        tl = self.agy_monitor.clean_monitor_timeline(mon_rows, five_h_to_weekly=0.25)
+        rst_indices = [i for i, c in enumerate(tl) if c["window_resets"]["gw"]]
+        # Only ONE window reset at index 2; both stale bounces stripped cleanly
+        self.assertEqual(rst_indices, [2])
+        self.assertTrue(tl[2]["in_place_resets"]["gw"])
+        self.assertAlmostEqual(tl[1]["gw"], 82.79, places=4)
+        self.assertAlmostEqual(tl[3]["gw"], 0.0, places=4)
+        self.assertAlmostEqual(tl[7]["gw"], 2.0, places=4)
+        self.assertAlmostEqual(tl[-1]["gw"], 2.0, places=4)
+
+        # _sanitize_live_snap_against_clean filters stale pre-reset 82.79% reading
+        live_stale = {
+            "accountId": "acct_bounce_1",
+            "pools": {
+                "gemini_weekly": {"usedPercent": 82.79, "resetsAt": same_reset_iso},
+            },
+        }
+        san = self.dashboard_data._sanitize_live_snap_against_clean(live_stale, tl)
+        self.assertTrue(san["pools"]["gemini_weekly"].get("staleReplicaFiltered"))
+        self.assertAlmostEqual(san["pools"]["gemini_weekly"]["usedPercent"], 2.0, places=4)
+
+        # Normal live reading with small pre-reservation (4.0%) is NOT clamped
+        live_normal = {
+            "accountId": "acct_bounce_1",
+            "pools": {
+                "gemini_weekly": {"usedPercent": 4.0, "resetsAt": same_reset_iso},
+            },
+        }
+        san_ok = self.dashboard_data._sanitize_live_snap_against_clean(live_normal, tl)
+        self.assertFalse(san_ok["pools"]["gemini_weekly"].get("staleReplicaFiltered", False))
+        self.assertAlmostEqual(san_ok["pools"]["gemini_weekly"]["usedPercent"], 4.0, places=4)
+
+        # Stale timeline (>180s old) does NOT clamp live reading (protects post-sleep catch-up)
+        tl_old = [dict(c, ts=c["ts"] - 600.0) for c in tl]
+        san_old = self.dashboard_data._sanitize_live_snap_against_clean(live_stale, tl_old)
+        self.assertFalse(san_old["pools"]["gemini_weekly"].get("staleReplicaFiltered", False))
+        self.assertAlmostEqual(san_old["pools"]["gemini_weekly"]["usedPercent"], 82.79, places=4)
+
+    def test_inplace_reset_non_regression_phantoms_refunds_sleep_and_run_tick(self):
+        tz8 = timezone(timedelta(hours=8))
+        same_reset_iso = "2026-12-26T22:02:32Z"
+        next_reset_iso = "2027-01-02T22:02:32Z"
+        stale_old_reset_iso = "2026-12-19T22:02:32Z"
+        base_dt = datetime(2026, 12, 25, 7, 0, 0, tzinfo=tz8)
+
+        def _seq(vals, resets=None):
+            rows = []
+            for idx, v in enumerate(vals):
+                dt = base_dt + timedelta(minutes=idx)
+                r_gw = resets[idx] if resets is not None else same_reset_iso
+                rows.append({
+                    "ts": round(dt.timestamp(), 3),
+                    "iso": dt.isoformat(timespec="seconds"),
+                    "ok": True,
+                    "idleSec": 600.0,
+                    "localActive": 0,
+                    "g5": 0.0,
+                    "gw": v,
+                    "c5": 0.0,
+                    "cw": 0.0,
+                    "events": [],
+                    "resets": {"g5": "", "gw": r_gw, "c5": "", "cw": ""},
+                    "accountId": "acct_nr_1",
+                })
+            return rows
+
+        # 1. 1-tick phantom zero rejected and repaired by Pass 1
+        tl_p1 = self.agy_monitor.clean_monitor_timeline(_seq([80.0, 82.79, 0.0, 82.79, 82.79]))
+        self.assertFalse(any(c["window_resets"]["gw"] for c in tl_p1))
+        self.assertFalse(any(c["in_place_resets"]["gw"] for c in tl_p1))
+        self.assertAlmostEqual(tl_p1[2]["gw"], 82.79, places=4)
+
+        # 2. 2-tick phantom zero rejected and repaired by Pass 1
+        tl_p2 = self.agy_monitor.clean_monitor_timeline(_seq([80.0, 82.79, 0.0, 0.0, 82.79, 82.79]))
+        self.assertFalse(any(c["window_resets"]["gw"] for c in tl_p2))
+        self.assertAlmostEqual(tl_p2[2]["gw"], 82.79, places=4)
+        self.assertAlmostEqual(tl_p2[3]["gw"], 82.79, places=4)
+
+        # 3. Live 1-tick tail drop protects history but stays unconfirmed (window_confirmed=False)
+        tl_tail = self.agy_monitor.clean_monitor_timeline(_seq([80.0, 82.79, 0.0]))
+        self.assertAlmostEqual(tl_tail[1]["gw"], 82.79, places=4)
+        self.assertTrue(tl_tail[2]["window_resets"]["gw"])
+        self.assertTrue(tl_tail[2]["in_place_resets"]["gw"])
+        self.assertFalse(tl_tail[2]["window_confirmed"]["gw"])
+
+        # 4. Small pre-reservation refunds (<=5%) are NOT split as in-place resets
+        for vals in ([80.0, 82.79, 79.48, 79.48], [8.0, 10.0, 5.0, 5.0], [3.0, 5.0, 0.0, 0.0]):
+            tl_ref = self.agy_monitor.clean_monitor_timeline(_seq(vals))
+            self.assertFalse(any(c["window_resets"]["gw"] for c in tl_ref), msg=f"vals={vals}")
+            self.assertFalse(any(c["in_place_resets"]["gw"] for c in tl_ref), msg=f"vals={vals}")
+
+        # 5. Normal scheduled reset after sleep (resetsAt advances by +7d):
+        #    in_place_resets=False and detect_quota_week_start returns sched_start_dt (06:02), NOT wake time (09:00)
+        t_sleep0 = datetime(2026, 12, 27, 4, 59, 0, tzinfo=tz8)
+        t_sleep1 = datetime(2026, 12, 27, 5, 0, 0, tzinfo=tz8)
+        t_wake0 = datetime(2026, 12, 27, 9, 0, 0, tzinfo=tz8)
+        t_wake1 = datetime(2026, 12, 27, 9, 1, 0, tzinfo=tz8)
+        mon_sleep = [
+            {"ts": t_sleep0.timestamp(), "iso": t_sleep0.isoformat(timespec="seconds"), "ok": True, "idleSec": 600.0, "localActive": 0, "g5": 0.0, "gw": 50.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": {"g5": "", "gw": same_reset_iso, "c5": "", "cw": ""}, "accountId": "acct_nr_1"},
+            {"ts": t_sleep1.timestamp(), "iso": t_sleep1.isoformat(timespec="seconds"), "ok": True, "idleSec": 600.0, "localActive": 0, "g5": 0.0, "gw": 50.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": {"g5": "", "gw": same_reset_iso, "c5": "", "cw": ""}, "accountId": "acct_nr_1"},
+            {"ts": t_wake0.timestamp(), "iso": t_wake0.isoformat(timespec="seconds"), "ok": True, "idleSec": 600.0, "localActive": 0, "g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0, "events": ["reset:gw"], "resets": {"g5": "", "gw": next_reset_iso, "c5": "", "cw": ""}, "accountId": "acct_nr_1"},
+            {"ts": t_wake1.timestamp(), "iso": t_wake1.isoformat(timespec="seconds"), "ok": True, "idleSec": 600.0, "localActive": 0, "g5": 0.0, "gw": 0.0, "c5": 0.0, "cw": 0.0, "events": [], "resets": {"g5": "", "gw": next_reset_iso, "c5": "", "cw": ""}, "accountId": "acct_nr_1"},
+        ]
+        tl_sleep = self.agy_monitor.clean_monitor_timeline(mon_sleep)
+        self.assertTrue(tl_sleep[2]["window_resets"]["gw"])
+        self.assertFalse(tl_sleep[2]["in_place_resets"]["gw"])
+        expected_sched = self.agy_usage.parse_local_naive(next_reset_iso) - timedelta(days=7)
+        wk_sleep = self.agy_usage.detect_quota_week_start(
+            [], datetime(2026, 12, 20, 0, 0, 0), monitor_rows=mon_sleep, pool_key="gemini_weekly", clean_rows=tl_sleep
+        )
+        self.assertEqual(wk_sleep, expected_sched)
+
+        # 6. Backward resetsAt stale-replica rollback is still rejected
+        tl_stale = self.agy_monitor.clean_monitor_timeline(
+            _seq([10.0, 12.0, 82.0, 12.0], resets=[same_reset_iso, same_reset_iso, stale_old_reset_iso, same_reset_iso])
+        )
+        self.assertFalse(any(c["window_resets"]["gw"] for c in tl_stale))
+        self.assertAlmostEqual(tl_stale[2]["gw"], 12.0, places=4)
+
+        # 7. run_tick() emits BOTH reset:gw and in_place_reset:gw on same-resetsAt sharp drop
+        with tempfile.TemporaryDirectory() as td:
+            mon_path = os.path.join(td, "monitor.jsonl")
+            acct_path = os.path.join(td, "accounts.json")
+            led_path = os.path.join(td, "ledger.jsonl")
+            prev_rec = {
+                "ts": round(time.time() - 60.0, 3),
+                "iso": datetime.fromtimestamp(time.time() - 60.0).astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "g5": 10.0,
+                "gw": 82.7907,
+                "c5": 0.0,
+                "cw": 0.0,
+                "dg5": 0.0,
+                "dgw": 0.0,
+                "dc5": 0.0,
+                "dcw": 0.0,
+                "events": [],
+                "resets": {"g5": "2026-12-25T05:00:00Z", "gw": same_reset_iso, "c5": "", "cw": ""},
+                "accountId": "acct_tick_1",
+            }
+            with open(mon_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(prev_rec) + "\n")
+
+            fake_wins = {
+                "gemini_5h": {"used": 10.0, "resetsAt": "2026-12-25T05:00:00Z"},
+                "gemini_weekly": {"used": 0.0, "resetsAt": same_reset_iso},
+                "claude_gpt_5h": {"used": 0.0, "resetsAt": ""},
+                "claude_gpt_weekly": {"used": 0.0, "resetsAt": ""},
+                "__meta__": {
+                    "accountId": "acct_tick_1",
+                    "accountLabel": "test",
+                    "plan": "ultra",
+                    "planName": "Ultra",
+                    "billingMode": "subscription",
+                },
+            }
+            with mock.patch.object(self.agy_monitor, "DATA_DIR", td), \
+                 mock.patch.object(self.agy_monitor, "MONITOR_LOG", mon_path), \
+                 mock.patch.object(self.agy_monitor, "ACCOUNTS_PATH", acct_path), \
+                 mock.patch.object(self.agy_monitor, "LEDGER_PATH", led_path), \
+                 mock.patch.object(self.agy_monitor, "record_account_seen", return_value=None), \
+                 mock.patch.object(self.agy_monitor, "maybe_auto_claim_legacy_account", return_value=""), \
+                 mock.patch.object(self.agy_monitor, "get_local_idle_seconds", return_value=(600.0, 0)), \
+                 mock.patch.object(self.agy_monitor, "probe_antigravity_quota", return_value=(True, "", fake_wins, 5)):
+                rec = self.agy_monitor.run_tick()
+
+            self.assertTrue(rec["ok"])
+            self.assertTrue(rec["changed"])
+            self.assertIn("reset:gw", rec["events"])
+            self.assertIn("in_place_reset:gw", rec["events"])
+            self.assertAlmostEqual(rec["dgw"], 0.0, places=6)
+            # Confirm reset:gw keeps valid split(":", 1)[1] format for summarize_clean_rows / is_monitor_change_row
+            self.assertFalse(self.agy_monitor.is_monitor_change_row(rec))
+
+    def test_rule_b_preserves_idle_external_stepped_spend_and_filters_phantom_bursts(self):
+        base_ts = 1798160000.0
+        resets_ok = {"g5": "2099-01-01T14:00:00Z", "gw": "2099-01-07T07:00:00Z", "c5": "", "cw": ""}
+
+        def _row(dt_sec, g5, gw, idle_sec, la=0, ev=None):
+            return {
+                "ts": base_ts + dt_sec,
+                "iso": datetime.fromtimestamp(base_ts + dt_sec).astimezone().isoformat(timespec="seconds"),
+                "ok": True,
+                "idleSec": idle_sec,
+                "localActive": la,
+                "g5": g5,
+                "gw": gw,
+                "c5": 0.0,
+                "cw": 0.0,
+                "events": list(ev or []),
+                "resets": resets_ok,
+            }
+
+        # Replicate live 2026-12-25 pattern:
+        # 1) Local turn (+0.0834% gw / +0.3336% g5)
+        # 2) Pure-idle external stepped +1% blocks: g5 0.3349 -> 6.5915 (+6.2566%),
+        #    gw 0.0837 -> 2.0841 (+2.0003%), leaving inv = +0.4362%
+        # 3) Local active 4:1 usage (+1.2003% gw / +4.8014% g5)
+        # 4) Active +1% pre-reservation open (+1.0% g5 / +1.0% gw -> inv = +1.1862%)
+        rows_pre_open = [
+            _row(0.0, 0.0, 0.0, 600.0, 0),
+            _row(60.0, 0.3336, 0.0834, 2.0, 1),
+            _row(1600.0, 0.3349, 0.0837, 1540.0, 0),
+            _row(1660.0, 1.5902, 1.0837, 1600.0, 0),
+            _row(1720.0, 2.5902, 1.0837, 1660.0, 0),
+            _row(2020.0, 3.5915, 2.0841, 1960.0, 0),
+            _row(2320.0, 4.5915, 2.0841, 2260.0, 0),
+            _row(2560.0, 5.5915, 2.0841, 2500.0, 0),
+            _row(2740.0, 6.5915, 2.0841, 2680.0, 0),
+            _row(3540.0, 11.3929, 3.2844, 5.0, 2),
+        ]
+        rows_with_active_open = rows_pre_open + [
+            _row(3600.0, 12.3929, 4.2844, 1.0, 2),
+        ]
+        # Ultra 5x neon rate = 0.50%/1M; 166,800 -> 0.0834%, 2,400,600 -> 1.2003%
+        ledger = [
+            {
+                "ts": base_ts + 60.0,
+                "startTs": base_ts + 20.0,
+                "startIso": datetime.fromtimestamp(base_ts + 20.0).astimezone().isoformat(timespec="seconds"),
+                "endIso": datetime.fromtimestamp(base_ts + 60.0).astimezone().isoformat(timespec="seconds"),
+                "model": "gemini-4-neon-high",
+                "status": "ok",
+                "invocations": 1,
+                "tokens": {"input": 166800, "cacheRead": 0, "output": 0, "billedSteps": 1},
+            },
+            {
+                "ts": base_ts + 3540.0,
+                "startTs": base_ts + 3000.0,
+                "startIso": datetime.fromtimestamp(base_ts + 3000.0).astimezone().isoformat(timespec="seconds"),
+                "endIso": datetime.fromtimestamp(base_ts + 3540.0).astimezone().isoformat(timespec="seconds"),
+                "model": "gemini-4-neon-high",
+                "status": "ok",
+                "invocations": 4,
+                "tokens": {"input": 2400600, "cacheRead": 0, "output": 0, "billedSteps": 4},
+            },
+        ]
+        since_dt = datetime.fromtimestamp(base_ts - 60.0)
+
+        # (a) Branch 2 (0.08 <= ex_tail < 0.45): idle stepped external spend preserved
+        clean_b2 = self.agy_monitor.clean_monitor_timeline(rows_pre_open, five_h_to_weekly=0.25)
+        corr_b2, _ = self.agy_usage.apply_local_token_correction(
+            clean_b2, ledger, {}, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )
+        rec_b2 = self.agy_usage.reconcile_shared_pools(
+            ledger,
+            rows_pre_open,
+            {},
+            since_dt,
+            mon_summary=self.agy_monitor.summarize_clean_rows(rows_pre_open, corr_b2, since_ts=since_dt.timestamp()),
+            five_h_to_weekly=0.25,
+            rate_preset="ultra_5x",
+        )["gemini"]
+        self.assertAlmostEqual(rec_b2["monIdleOnline"], 1.5645, delta=0.02)
+        self.assertAlmostEqual(rec_b2["externalTotal"], 1.5645, delta=0.02)
+        self.assertAlmostEqual(rec_b2["pendingPreReservation"], 0.4362, delta=0.02)
+
+        # (b) Branch 1 (ex_tail = 1.1862 after active +1% open): external ~1.56% preserved,
+        # pendingPreReservation bounded to ~1.44% (not ~2.87%!), real burst emitted, zero -0.00% burst
+        clean_b1 = self.agy_monitor.clean_monitor_timeline(rows_with_active_open, five_h_to_weekly=0.25)
+        corr_b1, _ = self.agy_usage.apply_local_token_correction(
+            clean_b1, ledger, {}, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )
+        rec_b1 = self.agy_usage.reconcile_shared_pools(
+            ledger,
+            rows_with_active_open,
+            {},
+            since_dt,
+            mon_summary=self.agy_monitor.summarize_clean_rows(
+                rows_with_active_open, corr_b1, since_ts=since_dt.timestamp()
+            ),
+            five_h_to_weekly=0.25,
+            rate_preset="ultra_5x",
+        )["gemini"]
+        self.assertAlmostEqual(rec_b1["monIdleOnline"], 1.5645, delta=0.02)
+        self.assertAlmostEqual(rec_b1["externalTotal"], 1.5645, delta=0.02)
+        self.assertAlmostEqual(rec_b1["pendingPreReservation"], 1.4362, delta=0.05)
+
+        bursts_b1 = self.dashboard_data._build_external_bursts(
+            corr_b1, ledger, weekly_rates={}, rate_preset="ultra_5x"
+        )
+        self.assertEqual(len(bursts_b1), 1)
+        self.assertEqual(bursts_b1[0]["pool"], "gemini")
+        self.assertAlmostEqual(bursts_b1[0]["gwDelta"], 1.5645, delta=0.02)
+        self.assertTrue(all(b["gwDelta"] >= 0.005 or b["cwDelta"] >= 0.005 for b in bursts_b1))
+
+        # (c) Partial refund settling inv down to 0.7500 leaves exactly 1.00% pending active hold
+        rows_after_ref = rows_with_active_open + [
+            _row(4000.0, 11.4151, 3.5997, 20.0, 1, ev=["rollback:g5(-0.9778%)", "rollback:gw(-0.6847%)"]),
+            _row(4060.0, 11.7790, 3.6907, 5.0, 1),
+        ]
+        clean_ref = self.agy_monitor.clean_monitor_timeline(rows_after_ref, five_h_to_weekly=0.25)
+        corr_ref, meta_ref = self.agy_usage.apply_local_token_correction(
+            clean_ref, ledger, {}, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )
+        self.assertAlmostEqual(meta_ref["pendingPreReservationGw"], 1.0, places=2)
+        self.assertAlmostEqual(corr_ref[-1]["gw"], 2.6907, places=2)
+
+        # (d) Brief 1-tick unburned idle pre-reservation (+1.0 g5 / +1.0 gw, inv=+0.75) stays stripped
+        rows_brief_idle = [
+            _row(0.0, 0.3336, 0.0834, 494.0, 0),
+            _row(60.0, 1.3336, 1.0834, 554.0, 0),
+        ]
+        clean_brief = self.agy_monitor.clean_monitor_timeline(rows_brief_idle, five_h_to_weekly=0.25)
+        corr_brief, meta_brief = self.agy_usage.apply_local_token_correction(
+            clean_brief, [], {}, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )
+        self.assertAlmostEqual(meta_brief["pendingPreReservationGw"], 1.0, places=3)
+        self.assertAlmostEqual(corr_brief[-1]["dgw_idle_on"], 0.0, places=3)
+
+        # (e) Active local multi-layer (5 x +1% opens + g5-only opens) still strips cleanly
+        rows_local_multi = [
+            _row(0.0, 0.0, 0.0, 5.0, 1),
+            _row(60.0, 1.0, 1.0, 5.0, 1),
+            _row(120.0, 2.0, 2.0, 5.0, 1),
+            _row(180.0, 3.0, 2.0, 5.0, 1),  # g5-only open while local active
+            _row(240.0, 4.0, 3.0, 5.0, 1),
+            _row(300.0, 5.0, 4.0, 5.0, 1),
+            _row(360.0, 6.0, 4.0, 5.0, 1),  # g5-only open while local active
+            _row(420.0, 7.0, 5.0, 5.0, 1),
+            _row(480.0, 7.8, 5.2, 5.0, 1),  # +0.20% real local turn
+        ]
+        led_local_multi = [
+            {
+                "ts": base_ts + 480.0,
+                "startTs": base_ts + 425.0,
+                "startIso": datetime.fromtimestamp(base_ts + 425.0).astimezone().isoformat(timespec="seconds"),
+                "endIso": datetime.fromtimestamp(base_ts + 480.0).astimezone().isoformat(timespec="seconds"),
+                "model": "gemini-4-neon-high",
+                "status": "ok",
+                "invocations": 1,
+                "tokens": {"input": 400000, "cacheRead": 0, "output": 0, "billedSteps": 1},
+            }
+        ]
+        rec_multi = self.agy_usage.reconcile_shared_pools(
+            led_local_multi, rows_local_multi, {}, since_dt, five_h_to_weekly=0.25, rate_preset="ultra_5x"
+        )["gemini"]
+        self.assertAlmostEqual(rec_multi["localEst"], 0.20, places=3)
+        self.assertAlmostEqual(rec_multi["poolTotal"], 0.20, places=3)
+        self.assertAlmostEqual(rec_multi["externalTotal"], 0.0, places=3)
+        self.assertAlmostEqual(rec_multi["pendingPreReservation"], 5.0, places=2)
+
+        # (f) _build_external_bursts filters phantom -0.00% Gemini burst (gwDelta < 0.005 even if g5Delta >= 0.05)
+        phantom_rows = [
+            {
+                "ts": base_ts + 100.0,
+                "iso": datetime.fromtimestamp(base_ts + 100.0).astimezone().isoformat(timespec="seconds"),
+                "g5": 1.33, "gw": 0.0841, "raw_gw": 1.0841, "c5": 0.0, "cw": 0.0,
+                "dg5": 1.0027, "dgw": 0.0007, "dc5": 0.0, "dcw": 0.0,
+                "dgw_active": 0.0, "dgw_idle_on": 0.0007, "dgw_offline": 0.0,
+                "token_corrected_gw": 0.0, "idle": True, "offline_gap": False,
+                "pool_gaps": {"gw": 60.0, "cw": 60.0}, "gap_sec": 60.0,
+                "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+            },
+            {
+                "ts": base_ts + 3000.0,
+                "iso": datetime.fromtimestamp(base_ts + 3000.0).astimezone().isoformat(timespec="seconds"),
+                "g5": 1.33, "gw": 0.0845, "raw_gw": 0.0845, "c5": 2.0, "cw": 0.50,
+                "dg5": 0.20, "dgw": 0.0004, "dc5": 2.0, "dcw": 0.50,
+                "dgw_active": 0.0, "dgw_idle_on": 0.0004, "dgw_offline": 0.0,
+                "token_corrected_gw": 0.0, "idle": True, "offline_gap": False,
+                "pool_gaps": {"gw": 60.0, "cw": 60.0}, "gap_sec": 60.0,
+                "window_resets": {"g5": False, "gw": False, "c5": False, "cw": False},
+            },
+        ]
+        f_bursts = self.dashboard_data._build_external_bursts(phantom_rows, [], weekly_rates={})
+        self.assertEqual(len(f_bursts), 1)
+        self.assertEqual(f_bursts[0]["pool"], "claude_gpt")
+        self.assertAlmostEqual(f_bursts[0]["cwDelta"], 0.50, places=4)
+        self.assertEqual(f_bursts[0]["gwDelta"], 0.0)
+
+    def test_recent_changes_merge_no_starvation_offline_reset_and_concurrent(self):
+        base_ts = time.time() - 72 * 3600.0
+
+        def _mk_clean(
+            offset_s,
+            gw,
+            dgw=0.0,
+            cw=0.0,
+            dcw=0.0,
+            idle=False,
+            gap_sec=60.0,
+            pg_gw=None,
+            pg_cw=None,
+            win_resets=None,
+            in_place=None,
+            dgw_active=None,
+            dgw_idle_on=None,
+            dgw_offline=None,
+            idle_sec=5.0,
+            local_active=1,
+        ):
+            ts_v = base_ts + offset_s
+            iso_v = datetime.fromtimestamp(ts_v).astimezone().isoformat(timespec="seconds")
+            wr = {"g5": False, "gw": False, "c5": False, "cw": False}
+            if win_resets:
+                wr.update(win_resets)
+            ip = {"g5": False, "gw": False, "c5": False, "cw": False}
+            if in_place:
+                ip.update(in_place)
+            pg = {
+                "g5": gap_sec,
+                "gw": gap_sec if pg_gw is None else pg_gw,
+                "c5": gap_sec,
+                "cw": gap_sec if pg_cw is None else pg_cw,
+            }
+            item = {
+                "ts": ts_v,
+                "iso": iso_v,
+                "g5": gw * 4.0,
+                "gw": gw,
+                "c5": cw * 4.0,
+                "cw": cw,
+                "dg5": dgw * 4.0,
+                "dgw": dgw,
+                "dc5": dcw * 4.0,
+                "dcw": dcw,
+                "gap_sec": gap_sec,
+                "offline_gap": gap_sec > 300.0,
+                "pool_gaps": pg,
+                "window_resets": wr,
+                "in_place_resets": ip,
+                "idle": idle,
+                "orig_row": {
+                    "iso": iso_v,
+                    "dg5": dgw * 4.0,
+                    "dgw": dgw,
+                    "idleSec": idle_sec,
+                    "localActive": local_active,
+                },
+            }
+            if dgw_active is not None or dgw_idle_on is not None or dgw_offline is not None:
+                item["dgw_active"] = float(dgw_active or 0.0)
+                item["dgw_idle_on"] = float(dgw_idle_on or 0.0)
+                item["dgw_offline"] = float(dgw_offline or 0.0)
+            return item
+
+        # 1) Offline + reset coexistence, in-place weekly reset, sub-0.005 idle suppression,
+        #    idle merge (<=20m), active merge (<=15m), concurrent burst attribution, and >130 active runs no-starvation.
+        rows = [
+            # Baseline tick before offline+reset
+            _mk_clean(0.0, gw=40.0, cw=10.0),
+            # Offline gap + g5 reset on the exact same tick (must emit BOTH reset and offline!)
+            _mk_clean(
+                7200.0,
+                gw=54.5,
+                dgw=14.5,
+                cw=10.0,
+                dcw=0.0,
+                idle=True,
+                gap_sec=7200.0,
+                win_resets={"g5": True},
+                dgw_active=0.0,
+                dgw_idle_on=0.0,
+                dgw_offline=14.5,
+                idle_sec=7200.0,
+                local_active=0,
+            ),
+            # Sub-display idle tick (< 0.005 alone) -> must be suppressed (no -0.00% row)
+            _mk_clean(
+                9000.0,
+                gw=54.502,
+                dgw=0.002,
+                idle=True,
+                dgw_active=0.0,
+                dgw_idle_on=0.002,
+                dgw_offline=0.0,
+                idle_sec=600.0,
+                local_active=0,
+            ),
+            # Two consecutive idle ticks 10m apart (0.30 + 0.45 = 0.75) -> merged into ONE idle run
+            _mk_clean(
+                11000.0,
+                gw=54.802,
+                dgw=0.30,
+                idle=True,
+                dgw_active=0.0,
+                dgw_idle_on=0.30,
+                dgw_offline=0.0,
+                idle_sec=1200.0,
+                local_active=0,
+            ),
+            _mk_clean(
+                11600.0,
+                gw=55.252,
+                dgw=0.45,
+                idle=True,
+                dgw_active=0.0,
+                dgw_idle_on=0.45,
+                dgw_offline=0.0,
+                idle_sec=1800.0,
+                local_active=0,
+            ),
+            # In-place weekly Gemini reset: 55.252 -> 0.0 (17.2% -> 100% style)
+            _mk_clean(
+                15000.0,
+                gw=0.0,
+                dgw=0.0,
+                cw=10.0,
+                win_resets={"gw": True},
+                in_place={"gw": True},
+                dgw_active=0.0,
+                dgw_idle_on=0.0,
+                dgw_offline=0.0,
+            ),
+            # Active cluster (3 ticks within 10m) that overlaps a concurrent external burst
+            _mk_clean(
+                16000.0, gw=0.60, dgw=0.60, idle=False, dgw_active=0.60, dgw_idle_on=0.0, dgw_offline=0.0
+            ),
+            _mk_clean(
+                16300.0, gw=1.50, dgw=0.90, idle=False, dgw_active=0.90, dgw_idle_on=0.0, dgw_offline=0.0
+            ),
+            _mk_clean(
+                16600.0, gw=2.10, dgw=0.60, idle=False, dgw_active=0.60, dgw_idle_on=0.0, dgw_offline=0.0
+            ),
+        ]
+
+        # Add 135 separate active runs (each separated by 20m > 15m merge threshold) to test starvation guard
+        cur_gw = 2.10
+        for i in range(135):
+            off_s = 20000.0 + i * 1200.0
+            cur_gw += 0.10
+            rows.append(
+                _mk_clean(
+                    off_s,
+                    gw=cur_gw,
+                    dgw=0.10,
+                    idle=False,
+                    dgw_active=0.10,
+                    dgw_idle_on=0.0,
+                    dgw_offline=0.0,
+                )
+            )
+
+        conc_start_iso = datetime.fromtimestamp(base_ts + 16000.0).strftime("%Y-%m-%d %H:%M:%S")
+        conc_end_iso = datetime.fromtimestamp(base_ts + 16600.0).strftime("%Y-%m-%d %H:%M:%S")
+        bursts_win = [
+            {
+                "startIso": conc_start_iso,
+                "endIso": conc_end_iso,
+                "durationMin": 10,
+                "kind": "online",
+                "pool": "gemini",
+                "hasConcurrent": True,
+                "hasIdleOnline": False,
+                "concurrentGwDelta": 1.45,
+                "gwDelta": 1.45,
+                "g5Delta": 5.8,
+                "cwDelta": 0.0,
+                "tickCount": 3,
+            }
+        ]
+
+        chgs = self.dashboard_data._build_recent_changes(rows, bursts_win, window="7d", mon_span_days=7.0)
+
+        # No starvation: all resets & all external events must still be retained even after 135 active runs
+        resets = [r for r in chgs if r["kind"] == "reset"]
+        offs = [r for r in chgs if r["kind"] == "offline"]
+        idles = [r for r in chgs if r["kind"] == "idle"]
+        concs = [r for r in chgs if r.get("hasConcurrent")]
+
+        self.assertEqual(len(resets), 2)
+        self.assertEqual(resets[0]["resetPools"], ["gw"])
+        self.assertEqual(resets[0]["inPlacePools"], ["gw"])
+        self.assertAlmostEqual(resets[0]["prevGw"], 55.252, places=3)
+        self.assertAlmostEqual(resets[0]["gw"], 0.0, places=3)
+        self.assertIn("原地", resets[0]["tagHuman"])
+
+        # Offline + reset coexistence on the 7200s tick
+        self.assertEqual(resets[1]["resetPools"], ["g5"])
+        self.assertEqual(resets[1]["inPlacePools"], [])
+        self.assertEqual(len(offs), 1)
+        self.assertAlmostEqual(offs[0]["dgw"], 14.5, places=3)
+        self.assertAlmostEqual(offs[0]["gapSec"], 7200.0, places=1)
+
+        # Sub-0.005 idle tick suppressed; two idle ticks merged into one 0.75% run
+        self.assertEqual(len(idles), 1)
+        self.assertAlmostEqual(idles[0]["dgw"], 0.75, places=4)
+        self.assertEqual(idles[0]["tickCount"], 2)
+        self.assertEqual(idles[0]["durationMin"], 10)
+
+        # Active cluster merged into 1 run (2.10%) and annotated with concurrentGwDelta = 1.45%
+        self.assertEqual(len(concs), 1)
+        self.assertEqual(concs[0]["kind"], "active")
+        self.assertEqual(concs[0]["tickCount"], 3)
+        self.assertAlmostEqual(concs[0]["dgw"], 2.10, places=4)
+        self.assertAlmostEqual(concs[0]["concurrentGwDelta"], 1.45, places=4)
+        self.assertIn("含并发 -1.45%", concs[0]["tagHuman"])
+
+        # Output is strictly newest-first
+        end_isos = [r["endIso"] for r in chgs]
+        self.assertEqual(end_isos, sorted(end_isos, reverse=True))
+
+        # 2) Multi-run concurrent burst split proportionally without over-reporting
+        split_rows = [
+            _mk_clean(0.0, gw=1.0, dgw=1.0, idle=False, dgw_active=1.0, dgw_idle_on=0.0, dgw_offline=0.0),
+            _mk_clean(300.0, gw=2.0, dgw=1.0, idle=True, dgw_active=0.0, dgw_idle_on=1.0, dgw_offline=0.0, idle_sec=300.0, local_active=0),
+            _mk_clean(600.0, gw=5.0, dgw=3.0, idle=False, dgw_active=3.0, dgw_idle_on=0.0, dgw_offline=0.0),
+        ]
+        mixed_burst = [
+            {
+                "startIso": datetime.fromtimestamp(base_ts).strftime("%Y-%m-%d %H:%M:%S"),
+                "endIso": datetime.fromtimestamp(base_ts + 600.0).strftime("%Y-%m-%d %H:%M:%S"),
+                "durationMin": 10,
+                "kind": "online",
+                "pool": "gemini",
+                "hasConcurrent": True,
+                "hasIdleOnline": True,
+                "concurrentGwDelta": 2.0,
+                "gwDelta": 3.0,
+                "g5Delta": 12.0,
+                "cwDelta": 0.0,
+                "tickCount": 3,
+            }
+        ]
+        split_chgs = self.dashboard_data._build_recent_changes(split_rows, mixed_burst, window="24h", mon_span_days=1.0)
+        split_concs = [r for r in split_chgs if r.get("hasConcurrent")]
+        self.assertEqual(len(split_concs), 2)
+        self.assertAlmostEqual(sum(r["concurrentGwDelta"] for r in split_concs), 2.0, places=4)
+        self.assertAlmostEqual(split_concs[0]["concurrentGwDelta"], 1.5, places=4)
+        self.assertAlmostEqual(split_concs[1]["concurrentGwDelta"], 0.5, places=4)
 
 
 if __name__ == "__main__":

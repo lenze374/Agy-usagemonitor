@@ -1483,6 +1483,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         rolling5h: '5小时滚动额度',
         weeklyPool: '周额度池',
         poolSplitHint: (l, e) => `我 ${l} · 别人 ${e}`,
+        poolSplitHold: p => ` · 预扣 ~${p}%`,
         noLivePools: '暂无实时额度数据',
         paygoNotice: '当前账号为按量付费模式 (Pay-As-You-Go)，无周期性共享额度池；「我的用量」中的本地 Token 记账仍正常工作。',
         weekSince: s => `本周期自 ${s} 起`,
@@ -1626,10 +1627,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         loadingDetails: '正在加载分账与账单...',
         refreshFail: m => `刷新失败: ${m}`,
         tagReset: '额度重置',
+        tagResetGw: 'Gemini 周重置',
+        tagResetG5: 'Gemini 5h 重置',
+        tagResetCw: 'C/G 周重置',
+        tagResetC5: 'C/G 5h 重置',
+        tagResetBothWk: 'C/G & Gem 周重置',
+        tagResetBoth5h: 'C/G & Gem 5h 重置',
+        tagResetGemBoth: 'Gemini 周/5h 重置',
+        tagResetCgBoth: 'C/G 周/5h 重置',
+        tagResetPool: { gw: 'Gem 周', g5: 'Gem 5h', cw: 'C/G 周', c5: 'C/G 5h' },
+        tagResetMulti: s => `${s} 重置`,
+        tagResetInPlace: ' (原地)',
         tagSleep: d => `离线时(${d})`,
         tagExtIdle: d => `别人用了(闲置${d})`,
         tagExt: '别人用了',
+        tagExtDur: d => `别人用了 · ${d}`,
         tagActive: '你正在用',
+        tagActiveDur: d => `你正在用 · ${d}`,
+        tagActiveConc: (dStr, concStr) => `你正在用${dStr ? ' · ' + dStr : ''} · 含并发 -${concStr}%`,
+        tagConcOnly: (dStr, concStr) => `并发外部${dStr ? ' · ' + dStr : ''} -${concStr}%`,
         tagJustNow: s => `你刚用完(${s}秒前)`,
         sessWin24h: '24h',
         sessWin7d: '7d',
@@ -1732,6 +1748,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         rolling5h: '5h rolling quota',
         weeklyPool: 'Weekly quota pool',
         poolSplitHint: (l, e) => `Mine ${l} · Ext ${e}`,
+        poolSplitHold: p => ` · Hold ~${p}%`,
         noLivePools: 'No live quota pools available',
         paygoNotice: 'Account uses Pay-As-You-Go billing with no periodic quota pools. Local token tracking in "My Usage" remains active.',
         weekSince: s => `Cycle since ${s}`,
@@ -1875,10 +1892,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         loadingDetails: 'Loading attribution & ledger...',
         refreshFail: m => `Refresh failed: ${m}`,
         tagReset: 'Quota Reset',
+        tagResetGw: 'Gemini Wk Reset',
+        tagResetG5: 'Gemini 5h Reset',
+        tagResetCw: 'C/G Wk Reset',
+        tagResetC5: 'C/G 5h Reset',
+        tagResetBothWk: 'Gem & C/G Wk Reset',
+        tagResetBoth5h: 'Gem & C/G 5h Reset',
+        tagResetGemBoth: 'Gemini Wk/5h Reset',
+        tagResetCgBoth: 'C/G Wk/5h Reset',
+        tagResetPool: { gw: 'Gem Wk', g5: 'Gem 5h', cw: 'C/G Wk', c5: 'C/G 5h' },
+        tagResetMulti: s => `${s} Reset`,
+        tagResetInPlace: ' (in-place)',
         tagSleep: d => `Offline (${d})`,
         tagExtIdle: d => `External (idle ${d})`,
         tagExt: 'External',
+        tagExtDur: d => `External · ${d}`,
         tagActive: 'Active',
+        tagActiveDur: d => `Active · ${d}`,
+        tagActiveConc: (dStr, concStr) => `Active${dStr ? ' · ' + dStr : ''} · +${concStr}% ext`,
+        tagConcOnly: (dStr, concStr) => `Concurrent ext${dStr ? ' · ' + dStr : ''} -${concStr}%`,
         tagJustNow: s => `Recent (${s}s ago)`,
         sessWin24h: '24h',
         sessWin7d: '7d',
@@ -2191,15 +2223,59 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return (isZh ? zhMap[key] : enMap[key]) || rawLabel || key;
     }
 
+    function formatResetTag(r, t) {
+      const pools = Array.isArray(r.resetPools) ? r.resetPools : [];
+      const inPlace = Array.isArray(r.inPlacePools) && r.inPlacePools.length > 0;
+      const suffix = inPlace ? t.tagResetInPlace : '';
+      if (!pools.length) return t.tagReset + suffix;
+      const key = pools.join(',');
+      if (key === 'gw') return t.tagResetGw + suffix;
+      if (key === 'g5') return t.tagResetG5 + suffix;
+      if (key === 'cw') return t.tagResetCw + suffix;
+      if (key === 'c5') return t.tagResetC5 + suffix;
+      if (key === 'gw,cw') return t.tagResetBothWk + suffix;
+      if (key === 'g5,c5') return t.tagResetBoth5h + suffix;
+      if (key === 'gw,g5') return t.tagResetGemBoth + suffix;
+      if (key === 'cw,c5') return t.tagResetCgBoth + suffix;
+      const names = pools.map(p => (t.tagResetPool && t.tagResetPool[p]) || p);
+      return t.tagResetMulti(names.join(' + ')) + suffix;
+    }
+
+    function formatChangeTime(r) {
+      const startIso = String(r.startIso || r.iso || '');
+      const endIso = String(r.endIso || r.iso || '');
+      if (r.kind === 'reset' || !startIso || startIso === endIso) {
+        return endIso.slice(5, 19);
+      }
+      if (startIso.slice(0, 16) === endIso.slice(0, 16)) {
+        return Number(r.tickCount || 1) > 1 ? endIso.slice(5, 16) : endIso.slice(5, 19);
+      }
+      if (startIso.slice(0, 10) === endIso.slice(0, 10)) {
+        return `${startIso.slice(5, 16)}–${endIso.slice(11, 16)}`;
+      }
+      return `${startIso.slice(5, 16)}–${endIso.slice(5, 16)}`;
+    }
+
     function localizeChangeTag(r) {
       const t = T();
       if (r.kind === 'offline') return t.tagSleep(fmtGapSec(r.gapSec));
-      if (r.kind === 'reset') return t.tagReset;
+      if (r.kind === 'reset') return formatResetTag(r, t);
+      const durMin = Number(r.durationMin || 0);
+      const durStr = durMin >= 2 ? fmtDuration(durMin) : '';
+      if (r.kind === 'concurrent') {
+        const concVal = Number(r.concurrentGwDelta || r.dgw || 0);
+        return t.tagConcOnly(durStr, concVal.toFixed(2));
+      }
       if (r.kind === 'idle') {
+        if (durStr) return t.tagExtDur(durStr);
         return r.idleSec !== null && r.idleSec !== undefined
           ? t.tagExtIdle(fmtGapSec(r.idleSec))
           : t.tagExt;
       }
+      if (r.hasConcurrent && Number(r.concurrentGwDelta || 0) >= 0.005) {
+        return t.tagActiveConc(durStr, Number(r.concurrentGwDelta).toFixed(2));
+      }
+      if (durStr) return t.tagActiveDur(durStr);
       const act = Number(r.localActive || 0);
       if (act > 0 || (r.idleSec !== null && r.idleSec !== undefined && Number(r.idleSec) <= 65)) {
         return t.tagActive;
@@ -2358,11 +2434,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             const isPartialPool = k === 'claude_gpt_weekly'
               ? Boolean(recWk.claudeGptCoveragePartial !== undefined ? recWk.claudeGptCoveragePartial : recWk.coveragePartial)
               : Boolean(recWk.coveragePartial);
-            const useMonTot = Number(wkRec.pendingPreReservation || 0) > 0.05 || isPartialPool;
+            const pendingPre = Number(wkRec.pendingPreReservation || 0);
+            const useMonTot = pendingPre >= 0.05 || isPartialPool;
             const baseTot = useMonTot ? Number(wkRec.poolTotal || 0) : used;
             const loc = Math.min(baseTot, Number(wkRec.localEst || 0));
             const ext = Math.max(0, baseTot - loc);
-            splitHint = `<span>${esc(t.poolSplitHint(fmtSpend(loc, 1), fmtSpend(ext, 1)))}</span>`;
+            const holdSuffix = pendingPre >= 0.05 ? t.poolSplitHold(pendingPre.toFixed(1)) : '';
+            splitHint = `<span>${esc(t.poolSplitHint(fmtSpend(loc, 1), fmtSpend(ext, 1)) + holdSuffix)}</span>`;
           }
 
           cards.push(`
@@ -2930,22 +3008,53 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const t = T();
       const m = d.monitor || {};
       const chgs = (m.recentChanges || []).filter(r => (
-        r.kind === 'reset' || Number(r.dgw || 0) >= 0.0005 || Number(r.dcw || 0) >= 0.0005
+        r.kind === 'reset'
+        || Number(r.dgw || 0) >= 0.0005
+        || Number(r.dcw || 0) >= 0.0005
+        || (r.hasConcurrent && Number(r.concurrentGwDelta || 0) >= 0.005)
       ));
       const filtered = chgs.filter(r => {
-        if (chgFilter === 'ext') return r.kind === 'idle' || r.kind === 'offline';
+        if (chgFilter === 'ext') {
+          return r.kind === 'idle' || r.kind === 'offline' || r.kind === 'concurrent' || Boolean(r.hasConcurrent);
+        }
         if (chgFilter === 'reset') return r.kind === 'reset';
         return true;
       });
       document.getElementById('changesBody').innerHTML = filtered.length ? filtered.map(r => {
-        const badgeCls = r.kind === 'offline' ? 'off' : (r.kind === 'idle' ? 'ext' : (r.kind === 'reset' ? 'danger' : 'local'));
+        let badgeCls = 'local';
+        if (r.kind === 'offline') badgeCls = 'off';
+        else if (r.kind === 'idle') badgeCls = 'ext';
+        else if (r.kind === 'reset') badgeCls = 'danger';
+        else if (r.kind === 'concurrent') badgeCls = 'warn';
+        else if (r.hasConcurrent) badgeCls = chgFilter === 'ext' ? 'ext' : 'warn';
+
         const gwRem = Math.max(0, 100 - Number(r.gw || 0));
         const cwRem = Math.max(0, 100 - Number(r.cw || 0));
+        let gwCell = `${gwRem.toFixed(1)}%${fmtNegDelta(r.dgw)}`;
+        let cwCell = `${cwRem.toFixed(1)}%${fmtNegDelta(r.dcw)}`;
+        if (r.kind === 'reset') {
+          const rPools = new Set(Array.isArray(r.resetPools) ? r.resetPools : []);
+          if (rPools.has('gw') && r.prevGw !== null && r.prevGw !== undefined && Number(r.prevGw) > Number(r.gw || 0) + 0.5) {
+            const prevGwRem = Math.max(0, 100 - Number(r.prevGw));
+            gwCell = `${prevGwRem.toFixed(1)}% → ${gwRem.toFixed(1)}%`;
+          } else {
+            gwCell = `${gwRem.toFixed(1)}%`;
+          }
+          if (rPools.has('cw') && r.prevCw !== null && r.prevCw !== undefined && Number(r.prevCw) > Number(r.cw || 0) + 0.5) {
+            const prevCwRem = Math.max(0, 100 - Number(r.prevCw));
+            cwCell = `${prevCwRem.toFixed(1)}% → ${cwRem.toFixed(1)}%`;
+          } else {
+            cwCell = `${cwRem.toFixed(1)}%`;
+          }
+        } else if (chgFilter === 'ext' && r.kind === 'active' && r.hasConcurrent && Number(r.concurrentGwDelta || 0) >= 0.005) {
+          gwCell = `${gwRem.toFixed(1)}%${fmtNegDelta(r.concurrentGwDelta)}`;
+          cwCell = `${cwRem.toFixed(1)}%`;
+        }
         return `
           <tr>
-            <td>${esc(r.iso.slice(5, 19))}</td>
-            <td class="num">${gwRem.toFixed(1)}%${esc(fmtNegDelta(r.dgw))}</td>
-            <td class="num">${cwRem.toFixed(1)}%${esc(fmtNegDelta(r.dcw))}</td>
+            <td>${esc(formatChangeTime(r))}</td>
+            <td class="num">${esc(gwCell)}</td>
+            <td class="num">${esc(cwCell)}</td>
             <td><span class="pill ${badgeCls}">${esc(localizeChangeTag(r))}</span></td>
           </tr>
         `;
@@ -3265,7 +3374,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const unclaimBtn = document.getElementById('btnUnclaimLegacy');
       if (unclaimBtn) unclaimBtn.hidden = !legBoundId;
       const rows = [
-        [t.diagVer, `v${diag.version || '0.4.1'}`],
+        [t.diagVer, `v${diag.version || '0.4.2'}`],
         [t.diagAppVer, diag.appVersion ? `v${diag.appVersion}${diag.appVersionSince ? ' (' + diag.appVersionSince.slice(5, 16) + ')' : ''}` : '-'],
         [t.diagAccount, `${diag.accountLabel || diag.accountId || '-'}${diag.planName || diag.plan ? ' (' + (diag.planName || diag.plan) + ')' : ''}`],
         [t.diagAccountsCount, String(diag.accountCount || 0)],

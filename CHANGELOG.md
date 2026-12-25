@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.4.2 (2026-12-25)
+
+### Fixed
+- **In-Place Quota Reset Handling (`src/agy_monitor.py`, `src/agy_usage.py`, `src/dashboard_data.py`, `tests/test_usage_monitor.py`)**:
+  - Detected sustained in-place quota resets (sharp downward drop to near-zero while `resetsAt` stays unchanged within `<=120s`) in both live polling (`run_tick()`) and timeline denoising (`_clean_single_account_timeline()`), tagging them with `in_place_resets` and guarding against brief post-reset stale-replica bounces.
+  - Updated `detect_quota_week_start()` to anchor weekly cycle boundaries on in-place resets and extended `_sanitize_live_snap_against_clean()` so stale pre-reset live snapshots do not overwrite freshly reset quota watermarks.
+- **Rule B Idle External Stepped-Billing Attribution, `-0.00%` Burst Filtering & Overview Hold Hint (`src/agy_usage.py`, `src/dashboard_data.py`, `src/dashboard_ui.py`, `tests/test_usage_monitor.py`, `tests/test_dashboard_24h_ui.py`)**:
+  - Updated `apply_local_token_correction()` Rule B to preserve genuine idle external stepped consumption instead of stripping or misattributing it to local pre-reservations, while still stripping unburned pre-reservation opens cleanly.
+  - Filtered sub-display (`<0.005%`) phantom `-0.00%` entries out of `_build_external_bursts()` so Overview external usage cards only show real weekly spend.
+  - Added a bilingual pending pre-reservation hold hint (`· 预扣 ~X.X%` / `· Hold ~X.X%`) to Overview weekly pool cards when `pendingPreReservation >= 0.05%`.
+- **Merged Trends & Split Activity Log with Accurate External & Resets Filters (`src/dashboard_data.py`, `src/dashboard_ui.py`, `tests/test_usage_monitor.py`, `tests/test_dashboard_24h_ui.py`)**:
+  - Added `_build_recent_changes()` to merge consecutive `active` ticks (`<=15m` gap) and `idle` ticks (`<=20m` gap), suppress sub-display (`<0.005%`) idle runs, preserve resets that occur on offline-gap ticks alongside offline consumption, annotate active runs overlapping concurrent external bursts (`hasConcurrent` / `concurrentGwDelta`), and guarantee retention of recent `External` and `Resets` entries without starvation.
+  - Updated `renderChangesTable()` and `localizeChangeTag()` to format merged time ranges, display exact reset pool labels with `(原地)` / `(in-place)` indicators and pre-reset `→` post-reset remaining percentages, and include concurrent external runs (showing concurrent delta) under the `External` filter in both `zh-CN` and `en`.
+
 ## v0.4.1 (2026-12-23)
 
 ### Fixed
